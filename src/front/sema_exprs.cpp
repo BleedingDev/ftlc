@@ -2198,7 +2198,8 @@ Type* Parser::qualified_type(Type* base, bool atomic) {
         t->ptr_cache = nullptr;
         t->quals = nullptr;
         if (!t->cv) t->unq = nullptr;
-        (atomic ? t->atomic : t->vol) = true;
+        if (atomic) t->atomic = true;
+        else t->vol = true;
     } else if (t->size != base->size) {
         t->size = base->size, t->align = base->align;
     }
