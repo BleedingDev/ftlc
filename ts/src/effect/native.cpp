@@ -773,6 +773,8 @@ static bool strict_effect_type(Checker::Checker* c, Checker::Type* t, EffectPart
     return effect_type(c, t, out);
 }
 static bool is_effect_v4(Checker::Checker* c);
+static bool has_explicit_promise_success_type_args(Checker::Checker* c, Ast::Node* node);
+static bool match_context_service_class(Checker::Checker* c, Ast::Node* cls, Ast::Node*& self_out, Ast::Node*& name_out, Ast::Node*& key_out);
 static bool is_effect_module_api(Checker::Checker* c, Ast::Node* node, const char* module, const char* api);
 static bool node_references_symbol(Checker::Checker* c, Ast::Node* node, Ast::Symbol* sym);
 static Ast::Node* object_literal_property_initializer(Ast::Node* node, const char* name);
@@ -990,7 +992,7 @@ static bool explicit_promise_effect_return(Checker::Checker* c, Ast::Node* fn) {
     auto parent = fn->parent;
     while (parent && Ast::is_parenthesized_expression(parent)) parent = parent->parent;
     if (!parent || !parent->type()) return false;
-    auto t = c->get_type_of_expression(parent);
+    auto t = c->get_type_from_type_node(parent->type());
     if (!t) return false;
     Slice<Checker::Type*> members = (t->flags() & Checker::TypeFlagsUnion) ? t->types() : slice_of<Checker::Type*>(t);
     for (auto m : members) {
@@ -1082,6 +1084,10 @@ static void rule_promiseInEffectSuccess(RuleContext& ctx) {
         if (!strict_effect_type(c, t, effect)) continue;
         if (!type_contains_promise(c, effect.a)) continue;
         if (explicit_promise_context(c, node)) continue;
+        if (has_explicit_promise_success_type_args(c, node)) continue;
+        if (node->kind == Ast::KindCallExpression &&
+            is_effect_api(c, node->as_call_expression()->expression, "sync"))
+            continue;
         ctx.add(error_start(ctx.sf, node), error_end(ctx.sf, node),
                 "The Effect success channel contains a Promise that is not awaited. Use Effect.promise or "
                 "Effect.tryPromise to represent async work. effect(promiseInEffectSuccess)", 377108);
@@ -2374,28 +2380,85 @@ static void rule_instanceOfSchema(RuleContext& ctx) {
                 377042);
     }
 }
+static const char* lazy_effect_like_kind(Checker::Checker* c, Checker::Type* t) {
+    if (!t) return nullptr;
+    auto sigs = c->get_signatures_of_type(t, Checker::SignatureKindCall);
+    if (len(sigs) != 1) return nullptr;
+    auto sig = sigs[0];
+    if (!sig || len(sig->type_parameters()) != 0) return nullptr;
+    if (len(sig->parameters) != 0) return nullptr;
+    auto rt = c->get_return_type_of_signature(sig);
+    EffectParts parts;
+    LayerParts lp;
+    if (strict_effect_type(c, rt, parts)) return "Effect";
+    if (layer_type(c, rt, lp)) return "Layer";
+    if (is_stream_type(c, rt)) return "Stream";
+    return nullptr;
+}
+static void lazy_effect_hit(RuleContext& ctx, Ast::Node* name_node, Str subject, const char* kind) {
+    Str m = subject + sstr(" returns a lazy ") + sstr(kind) + sstr(". ") + sstr(kind) +
+            sstr(" is already lazy, so wrapping it in a zero-argument function adds unnecessary indirection. "
+                 "effect(lazyEffect)");
+    add_hit(ctx, name_node, m, 377091);
+}
+static void lazy_effect_exported_decl(RuleContext& ctx, Ast::Node* name) {
+    if (!name || name->kind != Ast::KindIdentifier) return;
+    auto t = type_at_node(ctx.c, name);
+    auto kind = lazy_effect_like_kind(ctx.c, t);
+    if (!kind) return;
+    lazy_effect_hit(ctx, name, Str("Exported declaration '") + name->text() + "'", kind);
+}
 static void rule_lazyEffect(RuleContext& ctx) {
     if (!is_effect_v4(ctx.c)) return;
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindPropertySignature) continue;
-        auto type = node->type();
-        if (!type || type->kind != Ast::KindFunctionType) continue;
-        auto ft = type->as_function_type_node();
-        if (ft->FunctionLikeBase::parameters && len(ft->FunctionLikeBase::parameters->nodes)) continue;
-        auto ret_type = ft->FunctionLikeBase::type;
-        if (!ret_type) continue;
-        auto rt = ctx.c->get_type_from_type_node(ret_type);
-        EffectParts parts;
-        if (!strict_effect_type(ctx.c, rt, parts)) continue;
-        auto parent = Ast::find_ancestor(node, [](Ast::Node* n) { return n->kind == Ast::KindInterfaceDeclaration; });
-        if (!parent) continue;
-        auto iname = parent->name();
-        auto mname = node->name();
-        if (!iname || !mname) continue;
-        Str m = Str("Interface '") + iname->text() + "' member '" + mname->text() +
-                  "' returns a lazy Effect. Effect is already lazy, so wrapping it in a zero-argument function adds "
-                  "unnecessary indirection. effect(lazyEffect)";
-        add_hit(ctx, node, m, 377091);
+    for (auto stmt : ctx.sf->statements->nodes) {
+        if (!stmt) continue;
+        if (Ast::has_syntactic_modifier(stmt, Ast::ModifierFlagsExport)) {
+            if (stmt->kind == Ast::KindFunctionDeclaration) {
+                auto fd = stmt->as_function_declaration();
+                if (fd->BodyBase::body && fd->name()) lazy_effect_exported_decl(ctx, fd->name());
+            } else if (stmt->kind == Ast::KindVariableStatement) {
+                auto vs = stmt->as_variable_statement();
+                if (vs->declaration_list && vs->declaration_list->kind == Ast::KindVariableDeclarationList) {
+                    for (auto decl : vs->declaration_list->as_variable_declaration_list()->declarations->nodes)
+                        if (decl && decl->kind == Ast::KindVariableDeclaration)
+                            lazy_effect_exported_decl(ctx, decl->name());
+                }
+            }
+        }
+        if (stmt->kind == Ast::KindInterfaceDeclaration &&
+            Ast::has_syntactic_modifier(stmt, Ast::ModifierFlagsExport)) {
+            auto iface = stmt->as_interface_declaration();
+            if (!iface->name() || !iface->members) continue;
+            for (auto member : iface->members->nodes) {
+                if (!member) continue;
+                if (member->kind != Ast::KindPropertySignature && member->kind != Ast::KindMethodSignature) continue;
+                auto mname = member->name();
+                if (!mname) continue;
+                auto t = type_at_node(ctx.c, mname);
+                auto kind = lazy_effect_like_kind(ctx.c, t);
+                if (!kind) continue;
+                Str subject = Str("Interface '") + iface->name()->text() + "' member '" +
+                              Scanner::get_text_of_node(mname) + "'";
+                lazy_effect_hit(ctx, mname, subject, kind);
+            }
+        }
+        if (stmt->kind == Ast::KindClassDeclaration) {
+            Ast::Node* self = nullptr;
+            Ast::Node* cname = nullptr;
+            Ast::Node* key = nullptr;
+            if (!match_context_service_class(ctx.c, stmt, self, cname, key) || !cname) continue;
+            auto class_sym = ctx.c->get_symbol_at_location(cname);
+            auto class_type = class_sym ? ctx.c->get_type_of_symbol(class_sym) : nullptr;
+            ServiceParts svc{};
+            if (!class_type || !service_type(ctx.c, class_type, svc)) continue;
+            for (auto prop : ctx.c->get_properties_of_type(svc.shape)) {
+                auto pt = ctx.c->get_type_of_symbol(prop);
+                auto kind = lazy_effect_like_kind(ctx.c, pt);
+                if (!kind) continue;
+                Str subject = Str("Service '") + cname->text() + "' member '" + prop->name() + "'";
+                lazy_effect_hit(ctx, cname, subject, kind);
+            }
+        }
     }
 }
 static void rule_errorPayloadShadowsName(RuleContext& ctx) {
@@ -3343,6 +3406,70 @@ static Slice<FlowStep> flows_at(Checker::Checker* c, Ast::Node* node, Ast::Node*
     collect_flow_steps(c, node, steps, subject, 0);
     return steps;
 }
+static bool explicit_promise_success_api(Checker::Checker* c, Ast::Node* callee) {
+    callee = skip_parens(callee);
+    if (callee && callee->kind == Ast::KindCallExpression)
+        callee = skip_parens(callee->as_call_expression()->expression);
+    static const char* apis[] = {"succeed", "as", "map", "zipWith"};
+    for (auto api : apis)
+        if (is_effect_api2(c, callee, api)) return true;
+    return false;
+}
+static bool call_explicit_promise_type_args(Checker::Checker* c, Ast::Node* n) {
+    n = skip_parens(n);
+    if (!n || n->kind != Ast::KindCallExpression) return false;
+    auto call = n->as_call_expression();
+    if (!call->type_arguments || len(call->type_arguments->nodes) == 0) return false;
+    return explicit_promise_success_api(c, call->expression);
+}
+static bool flow_step_explicit_promise(Checker::Checker* c, FlowStep& st) {
+    if (step_has_explicit_type_args(st) && explicit_promise_success_api(c, st.callee)) return true;
+    // Parenthesized transformation arguments are opaque to the shared flow
+    // collector, but explicit type arguments still annotate the success channel.
+    auto raw = skip_parens(st.raw);
+    if (raw && raw != st.call && call_explicit_promise_type_args(c, raw)) return true;
+    return false;
+}
+static bool node_is_pipe_call(Checker::Checker* c, Ast::Node* n) {
+    n = skip_parens(n);
+    if (!n || n->kind != Ast::KindCallExpression) return false;
+    auto call = n->as_call_expression();
+    auto callee = skip_parens(call->expression);
+    if (!callee) return false;
+    if (callee->kind == Ast::KindIdentifier && callee->text() == "pipe" &&
+        is_effect_package_export(c, callee, "pipe"))
+        return true;
+    if (callee->kind == Ast::KindPropertyAccessExpression) {
+        auto pa = callee->as_property_access_expression();
+        if (!pa->name() || pa->name()->text() != "pipe") return false;
+        auto base = skip_parens(pa->expression);
+        auto base_sym = base ? c->get_symbol_at_location(base) : nullptr;
+        auto base_target = base_sym ? alias_target_of(c, base_sym) : nullptr;
+        if (base_target && (base_target->flags() & Ast::SymbolFlagsModule) &&
+            is_effect_package_export(c, callee, "pipe"))
+            return true;
+        return base != nullptr;
+    }
+    return false;
+}
+static bool has_explicit_promise_success_type_args(Checker::Checker* c, Ast::Node* node) {
+    node = skip_parens(node);
+    if (!node) return false;
+    if (call_explicit_promise_type_args(c, node)) return true;
+    if (node->kind != Ast::KindCallExpression) return false;
+    Ast::Node* subject = nullptr;
+    auto steps = flows_at(c, node, subject);
+    if (len(steps) == 0) return false;
+    bool pipe_rooted = node_is_pipe_call(c, node);
+    int last = len(steps) - 1;
+    if (pipe_rooted && call_explicit_promise_type_args(c, subject)) return true;
+    for (int i = 0; i < len(steps); ++i) {
+        if (!flow_step_explicit_promise(c, steps[i])) continue;
+        if (pipe_rooted || i == last) return true;
+    }
+    return false;
+}
+
 
 // Option.match handler parsing
 struct OptionHandlers {
@@ -4009,7 +4136,13 @@ static bool is_stable_expression_at(Checker::Checker* c, Ast::Node* expression, 
             if (!enum_sym || !member || !(enum_sym->flags() & Ast::SymbolFlagsEnum) ||
                 !(member->flags() & Ast::SymbolFlagsEnumMember))
                 return false;
-            return true;
+            auto decl = member->value_declaration();
+            if (!decl || !Ast::is_enum_member(decl)) return false;
+            auto parent = decl->parent;
+            if (!parent) return false;
+            auto df = Ast::get_source_file_of_node(parent);
+            auto lf = Ast::get_source_file_of_node(location);
+            return df && df == lf && parent->end() <= location->pos();
         }
         case Ast::KindIdentifier: {
             auto sym = c->get_symbol_at_location(expression);
@@ -4471,7 +4604,7 @@ static void rule_syncToSucceed(RuleContext& ctx) {
         if (!call->arguments || len(call->arguments->nodes) != 1) continue;
         LazyFn lazy{};
         if (!parse_lazy_fn(call->arguments->nodes[0], LZ_THUNK, lazy)) continue;
-        if (!is_constant_expr(lazy.expr)) continue;
+        if (!is_stable_expression_at(ctx.c, lazy.expr, node)) continue;
         add_hit(ctx, call->expression,
                 "`Effect.succeed` expresses this constant value more directly than `Effect.sync`. "
                 "effect(syncToSucceed)",
@@ -5886,16 +6019,36 @@ static void rule_manualMetricTapToTrack(RuleContext& ctx) {
         }
     }
 }
+static bool is_void_expression_node(Ast::Node* n) {
+    n = skip_parens(n);
+    if (!n) return false;
+    if (n->kind == Ast::KindIdentifier && n->text() == "undefined") return true;
+    if (n->kind == Ast::KindVoidExpression) {
+        auto operand = skip_parens(n->as_void_expression()->expression);
+        return operand && operand->kind == Ast::KindNumericLiteral && operand->text() == "0";
+    }
+    return false;
+}
 static void rule_mapConstToAs(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         Ast::Node* subject = nullptr;
         auto steps = flows_at(ctx.c, node, subject);
         for (auto& st : steps) {
-            if (!is_effect_api2(ctx.c, st.callee, "map") || len(st.args) != 1) continue;
+            if (len(st.args) != 1 || step_has_explicit_type_args(st)) continue;
+            if (!is_effect_api2(ctx.c, st.callee, "map")) continue;
             LazyFn cb{};
             if (!parse_lazy_fn(st.args[0], LZ_ATMOST1, cb)) continue;
-            if (!is_constant_expr(cb.expr)) continue;
+            if (cb.node->type()) continue;
+            if (len(cb.params) == 1) {
+                auto p = cb.params[0];
+                if (!p || p->kind != Ast::KindParameter || Ast::is_this_parameter(p) ||
+                    !plain_parameter(p, nullptr, nullptr))
+                    continue;
+            }
+            auto value = skip_parens(cb.expr);
+            if (is_void_expression_node(value)) continue;
+            if (!is_stable_expression_at(ctx.c, value, st.callee)) continue;
             add_hit(ctx, st.callee,
                     "`Effect.as` expresses replacing the success value with a constant directly. "
                     "effect(mapConstToAs)",
