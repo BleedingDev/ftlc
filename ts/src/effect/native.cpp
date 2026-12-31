@@ -7284,34 +7284,75 @@ static void rule_effectDoNotation(RuleContext& ctx) {
                 377085);
     }
 }
+static Ast::Node* skip_outer_exprs(Ast::Node* n) {
+    for (int guard = 0; n && guard < 64; ++guard) {
+        switch (n->kind) {
+            case Ast::KindParenthesizedExpression: n = n->as_parenthesized_expression()->expression; break;
+            case Ast::KindAsExpression: n = n->as_as_expression()->expression; break;
+            case Ast::KindSatisfiesExpression: n = n->as_satisfies_expression()->expression; break;
+            case Ast::KindNonNullExpression: n = n->as_non_null_expression()->expression; break;
+            case Ast::KindTypeAssertionExpression: n = n->as_type_assertion()->expression; break;
+            default: return n;
+        }
+    }
+    return n;
+}
+static bool concurrency_definitely_absent(Ast::Node* arg) {
+    auto n = skip_outer_exprs(arg);
+    if (!n || n->kind != Ast::KindObjectLiteralExpression) return false;
+    auto obj = n->as_object_literal_expression();
+    if (!obj->properties) return true;
+    for (auto prop : obj->properties->nodes) {
+        if (!prop) continue;
+        if (prop->kind == Ast::KindSpreadAssignment) return false;
+        auto name = prop->name();
+        if (!name) return false;
+        if (name->kind == Ast::KindComputedPropertyName) return false;
+        auto [text, ok] = Ast::try_get_text_of_property_name(name);
+        if (!ok) return false;
+        if (text == "concurrency") return false;
+    }
+    return true;
+}
 static void rule_missingConcurrencyOption(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         auto call = node->as_call_expression();
-        if (!is_effect_api2(ctx.c, call->expression, "forEach")) continue;
-        if (!call->arguments || len(call->arguments->nodes) < 2) continue;
-        bool has_concurrency = false;
-        for (int i = 2; i < len(call->arguments->nodes); ++i) {
-            auto a = skip_parens(call->arguments->nodes[i]);
-            if (!a) continue;
-            if (a->kind == Ast::KindObjectLiteralExpression) {
-                auto obj = a->as_object_literal_expression();
-                if (obj->properties) {
-                    for (auto prop : obj->properties->nodes) {
-                        if (prop && prop->kind == Ast::KindPropertyAssignment) {
-                            auto pa = prop->as_property_assignment();
-                            if (pa->name() && Ast::is_identifier(pa->name()) && pa->name()->text() == "concurrency")
-                                has_concurrency = true;
-                        }
-                    }
-                }
+        if (!call->expression || !call->arguments) continue;
+        const char* api = nullptr;
+        if (is_effect_api2(ctx.c, call->expression, "forEach")) api = "forEach";
+        else if (is_effect_api2(ctx.c, call->expression, "all")) api = "all";
+        if (!api) continue;
+        auto args = call->arguments->nodes;
+        int nargs = len(args);
+        if (nargs == 0) continue;
+        bool report = false;
+        if (strcmp(api, "all") == 0) {
+            Ast::Node* options = nargs == 1 ? args[0] : args[1];
+            if (concurrency_definitely_absent(options)) report = true;
+            else if (nargs == 1) {
+                auto o = skip_outer_exprs(options);
+                if (!o || o->kind != Ast::KindObjectLiteralExpression) report = true;
+            } else {
+                auto o = skip_outer_exprs(options);
+                if (!o || o->kind != Ast::KindObjectLiteralExpression) report = false;
+            }
+        } else {
+            if (nargs == 1) {
+                report = true;
+            } else if (nargs == 2) {
+                auto o = skip_outer_exprs(args[1]);
+                if (o && o->kind == Ast::KindObjectLiteralExpression) report = concurrency_definitely_absent(args[1]);
+                else report = true;
+            } else {
+                report = concurrency_definitely_absent(args[2]);
             }
         }
-        if (has_concurrency) continue;
-        add_hit(ctx, call->expression,
-                "`Effect.forEach` runs sequentially unless `concurrency` is set; pass `{ concurrency: 1 }` to keep "
-                "sequential execution or set the concurrency you intend. effect(missingConcurrencyOption)",
-                377188);
+        if (!report) continue;
+        Str msg = Str("`Effect.") + sstr(api) +
+                  "` runs sequentially unless `concurrency` is set; pass `{ concurrency: 1 }` to keep sequential "
+                  "execution or set the concurrency you intend. effect(missingConcurrencyOption)";
+        add_hit(ctx, call->expression, msg, 377188);
     }
 }
 static void rule_strictBooleanExpressions(RuleContext& ctx) {
