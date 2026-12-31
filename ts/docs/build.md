@@ -54,3 +54,16 @@ use the **patched tsrs executable** from `@effect/tsgo@0.80.0` and `effect@4.2.2
 ```sh
 sh tests/effect.sh "$bin" /absolute/path/to/tsrs /absolute/path/to/node_modules/effect
 ```
+
+For broader rule coverage, compare all of the pinned Effect v4 preview fixtures as one
+CLI project. This tests diagnostics, not the language service's code fixes. From `ts`:
+
+```sh
+ref=/absolute/path/to/patched/tsrs
+deps=$(mktemp -d)
+cp effect/upstream/testdata/tests/effect-v4/package.json "$deps/"
+npm install --prefix "$deps" --ignore-scripts --legacy-peer-deps
+for mode in hybrid direct; do
+  sh tests/effect-registry.sh "$ref" "$PWD/effect/target/release/$mode/ftl-ts" "$deps/node_modules"
+done
+```

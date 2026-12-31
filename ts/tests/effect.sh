@@ -52,6 +52,15 @@ write '// @ts-expect-error' 'Effect.succeed(42);' '// @ts-expect-error' 'export 
 compare --noEmit --incremental
 grep -q '^test.ts(3,1): error TS377001:' got
 grep -q '^test.ts(4,1): error TS2578:' got
+# Only the inherited rule changes. Both expectations become unused, then
+# restoring the policy must consume the first one again.
+mv base.json saved.json
+sed 's/"floatingEffect":"error"/"floatingEffect":"off"/' saved.json > base.json
+compare --noEmit --incremental
+grep -q '^test.ts(2,1): error TS2578:' got
+mv saved.json base.json
+compare --noEmit --incremental
+grep -q '^test.ts(3,1): error TS377001:' got
 write '// @ts-ignore' 'Effect.succeed(42);'
 compare --noEmit
 grep -q 'error TS377001:' got
