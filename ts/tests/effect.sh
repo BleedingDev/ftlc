@@ -256,6 +256,57 @@ grep -q 'TS377023:' got
 grep -q 'TS377085:' got
 grep -q 'TS377092:' got
 grep -q 'TS377127:' got
+# Numeric rewrites, tagged-dispatch predicates and runtime calls in Effects.
+cat > rules3.json <<'JSON'
+{"compilerOptions":{"module":"preserve","strict":true,"skipLibCheck":true,"types":[],
+"plugins":[{"name":"@effect/language-service","diagnostics":true,
+"diagnosticSeverity":{"preferEffectNumber":"warning","catchAllTagDispatchToCatchTag":"warning","catchIfTagToCatchTag":"warning","catchTagToCatchReason":"warning","runEffectInsideEffect":"warning"}}]},
+"files":["rules3.ts"]}
+JSON
+cat > rules3.ts <<'TS'
+// @effect-diagnostics preferEffectNumber:warning
+// @effect-diagnostics catchAllTagDispatchToCatchTag:warning
+// @effect-diagnostics catchIfTagToCatchTag:warning
+// @effect-diagnostics catchTagToCatchReason:warning
+// @effect-diagnostics runEffectInsideEffect:warning
+import { Effect, Predicate } from "effect";
+declare const value: number;
+declare const values: Array<number>;
+export const clamp = Math.min(10, Math.max(0, value));
+export const rounded = Math.round(value * 100) / 100;
+export const summed = values.reduce((a, b) => a + b, 0);
+export const stepped = values.map((n) => n + 1);
+export const between = value >= 0 && value <= 10;
+export const divided = value === 0 ? 0 : 10 / value;
+export const parsed = Number.isNaN(Number("1"));
+class AError { readonly _tag = "AError"; }
+class BError { readonly _tag = "BError"; }
+declare const program: Effect.Effect<number, AError | BError>;
+export const catchAll = program.pipe(
+  Effect.catch((e) => Predicate.isTagged(e, "AError") ? Effect.succeed(1) : Effect.fail(e))
+);
+export const catchIf = program.pipe(
+  Effect.catchIf((e) => Predicate.isTagged(e, "AError"), () => Effect.succeed(1))
+);
+class ReasonA { readonly _tag = "ReasonA"; }
+class ReasonB { readonly _tag = "ReasonB"; }
+class OuterError { readonly _tag = "OuterError"; constructor(readonly reason: ReasonA | ReasonB) {} }
+declare const described: Effect.Effect<number, OuterError>;
+export const reason = described.pipe(
+  Effect.catchTag("OuterError", (e) =>
+    e.reason._tag === "ReasonA" ? Effect.succeed(1) : Effect.fail(e)
+  )
+);
+export const runtime = Effect.gen(function*() {
+  yield* Effect.succeed(1).pipe(Effect.runSync);
+});
+TS
+compare --noEmit -p rules3.json
+grep -q 'TS377230:' got
+grep -q 'TS377122:' got
+grep -q 'TS377131:' got
+grep -q 'TS377110:' got
+grep -q 'TS377024:' got
 # React hook names end a pipeable run only when the program references React.
 mkdir -p node_modules/react
 echo '{"name":"react","version":"19.0.0","types":"index.d.ts"}' > node_modules/react/package.json

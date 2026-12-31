@@ -93,6 +93,8 @@ struct Override {
     bool extended_key_detection{};
     bool has_pipeable_min_arg_count{};
     int pipeable_min_arg_count{};
+    bool has_branded_schema_classes{};
+    Slice<Str> branded_schema_classes{};
 };
 struct Options {
     bool present{};
@@ -113,6 +115,8 @@ struct Options {
     Slice<KeyPattern> key_patterns{};
     bool extended_key_detection{};
     int pipeable_min_arg_count{2};
+    bool has_branded_schema_classes{};
+    Slice<Str> branded_schema_classes{};
 };
 
 static bool glob_segment_matches(Str pattern, Str text) {
@@ -280,6 +284,10 @@ static Options effective_options(Options& o, Str file_name, Str base_dir) {
         if (ov.has_key_patterns) eff.key_patterns = ov.key_patterns;
         if (ov.has_extended_key_detection) eff.extended_key_detection = ov.extended_key_detection;
         if (ov.has_pipeable_min_arg_count) eff.pipeable_min_arg_count = ov.pipeable_min_arg_count;
+        if (ov.has_branded_schema_classes) {
+            eff.has_branded_schema_classes = true;
+            eff.branded_schema_classes = ov.branded_schema_classes;
+        }
     }
     return any ? eff : o;
 }
@@ -470,6 +478,10 @@ struct Options ParseOptions(TsOptions::ParsedCommandLine* cmd) {
                 o.extended_key_detection = as<bool>(v);
             if (auto v = fields->get_or_zero("pipeableMinArgCount"); v.is<double>())
                 o.pipeable_min_arg_count = int(as<double>(v));
+            if (fields->get_or_zero("brandedSchemaClasses") != nullptr) {
+                o.has_branded_schema_classes = true;
+                o.branded_schema_classes = json_string_list(fields->get_or_zero("brandedSchemaClasses"));
+            }
             if (!len(o.effect_fn)) {
                 Slice<Str> d{};
                 d.push(Str("span"));
@@ -509,6 +521,11 @@ struct Options ParseOptions(TsOptions::ParsedCommandLine* cmd) {
                         if (auto pv = opts2->get_or_zero("pipeableMinArgCount"); pv.is<double>()) {
                             ov.has_pipeable_min_arg_count = true;
                             ov.pipeable_min_arg_count = int(as<double>(pv));
+                        }
+                        if (opts2->get_or_zero("brandedSchemaClasses") != nullptr) {
+                            ov.has_branded_schema_classes = true;
+                            ov.branded_schema_classes =
+                                json_string_list(opts2->get_or_zero("brandedSchemaClasses"));
                         }
                         auto rv = opts2->get_or_zero("topLevelNamedReexports");
                         if (rv != nullptr && rv.is<Str>()) {
@@ -1190,8 +1207,14 @@ static bool function_is_effect_callback(Ast::Node* fn) {
     Str n = pa->name()->text();
     if (n == "gen" || n == "fn" || n == "fnUntraced" || n == "sync" || n == "suspend" || n == "promise" ||
         n == "callback" || n == "try" || n == "tryPromise") {
-        // A callback argument (not the receiver of a property method).
-        if (!(len(((Ast::Node*)call)->arguments()) > 0 && ((Ast::Node*)call)->arguments()[0] == fn)) return false;
+        // A callback argument (not the receiver of a property method). Effect.gen and
+        // Effect.fn also accept an options object before the callback.
+        auto args = ((Ast::Node*)call)->arguments();
+        bool direct = len(args) > 0 && skip_parens(args[0]) == fn;
+        bool with_options = len(args) > 1 && skip_parens(args[1]) == fn && args[0] &&
+                            args[0]->kind != Ast::KindArrowFunction &&
+                            args[0]->kind != Ast::KindFunctionExpression;
+        if (!direct && !with_options) return false;
         if (n == "fn" || n == "fnUntraced") {
             // Only a generator passed to Effect.fn runs in an Effect context.
             return (fn->kind == Ast::KindFunctionExpression && fn->as_function_expression()->asterisk_token) ||
@@ -1684,9 +1707,17 @@ static bool function_arg_of_effect_api(Checker::Checker* c, Ast::Node* fn, const
     if (!parent || parent->kind != Ast::KindCallExpression) return false;
     auto call = parent->as_call_expression();
     auto callee = call->expression;
-    if (len(parent->arguments()) == 0 || parent->arguments()[0] != fn) return false;
+    auto args = parent->arguments();
+    int fn_index = -1;
+    for (int i = 0; i < len(args); ++i)
+        if (skip_parens(args[i]) == fn) { fn_index = i; break; }
+    if (fn_index < 0) return false;
+    bool has_options_prefix = fn_index == 1 && args[0] &&
+                              args[0]->kind != Ast::KindArrowFunction &&
+                              args[0]->kind != Ast::KindFunctionExpression;
+    if (fn_index != 0 && !has_options_prefix) return false;
     if (!callee) return false;
-    // Effect.gen(cb)
+    // Effect.gen(cb) / Effect.gen({ self }, cb)
     if (is_effect_api(c, callee, "gen")) {
         if (variant && *variant) *variant = "gen";
         return true;
@@ -3805,6 +3836,10 @@ static void rule_optionMatchBooleanToPredicate(RuleContext& ctx) {
         Ast::Node* subject = nullptr;
         auto steps = flows_at(ctx.c, node, subject);
         for (auto& st : steps) {
+            if (st.call && st.call->kind == Ast::KindCallExpression) {
+                auto tc = st.call->as_call_expression();
+                if (tc->type_arguments && len(tc->type_arguments->nodes) > 0) continue;
+            }
             OptionHandlers h{};
             if (!try_parse_match_handlers(ctx.c, st, h)) continue;
             bool none_value = false;
@@ -3864,7 +3899,7 @@ static bool option_match_to_array_handlers(Checker::Checker* c, Ast::Node* on_no
     auto some_t = c->get_type_of_expression(some_ret);
     return none_t && some_t && !Checker::is_tuple_type(none_t) && !Checker::is_tuple_type(some_t);
 }
-static bool option_match_result_contextually_typed(Checker::Checker* c, FlowStep& st) {
+static bool option_match_result_may_be_contextually_typed(Checker::Checker* c, FlowStep& st) {
     Ast::Node* result = nullptr;
     if (st.data_first) {
         result = st.call;
@@ -3872,9 +3907,11 @@ static bool option_match_result_contextually_typed(Checker::Checker* c, FlowStep
         auto parent = st.call->parent;
         if (parent && parent->kind == Ast::KindCallExpression) {
             auto pc = parent->as_call_expression();
-            if (pc->arguments && len(pc->arguments->nodes) > 0 &&
-                skip_parens(pc->arguments->nodes[len(pc->arguments->nodes) - 1]) == st.call)
-                result = parent;
+            if (!pc->type_arguments || len(pc->type_arguments->nodes) == 0) {
+                if (pc->arguments && len(pc->arguments->nodes) > 0 &&
+                    skip_parens(pc->arguments->nodes[len(pc->arguments->nodes) - 1]) == st.call)
+                    result = parent;
+            }
         }
     }
     if (!result) return true;
@@ -3892,7 +3929,7 @@ static void rule_optionMatchToCombinator(RuleContext& ctx) {
             if (is_identity_callback(ctx.c, h.on_some)) {
                 if (is_null_thunk(ctx.c, h.on_none)) combinator = "getOrNull";
                 else if (is_undefined_thunk(ctx.c, h.on_none)) combinator = "getOrUndefined";
-                else if (!option_match_result_contextually_typed(ctx.c, st)) combinator = "getOrElse";
+                else if (!option_match_result_may_be_contextually_typed(ctx.c, st)) combinator = "getOrElse";
             } else if (option_match_to_array_handlers(ctx.c, h.on_none, h.on_some)) {
                 combinator = "toArray";
             }
@@ -5263,42 +5300,47 @@ static void rule_preferEffectString(RuleContext& ctx) {
 static bool is_global_member_symbol(Checker::Checker* c, Ast::Node* expr, const char* global_name, const char* member) {
     return is_global_member(c, expr, sstr(global_name), sstr(member));
 }
-static void rule_preferEffectNumber(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        auto call = node->as_call_expression();
-        if (!is_global_member_symbol(ctx.c, call->expression, "Math", "min")) continue;
-        if (!call->arguments || len(call->arguments->nodes) != 2) continue;
-        bool nested = false;
-        for (auto arg : call->arguments->nodes) {
-            auto a = skip_parens(arg);
-            if (!a || a->kind != Ast::KindCallExpression) continue;
-            auto ac = a->as_call_expression();
-            if (is_global_member_symbol(ctx.c, ac->expression, "Math", "max") && ac->arguments &&
-                len(ac->arguments->nodes) == 2)
-                nested = true;
-        }
-        if (!nested) continue;
-        add_hit(ctx, call->expression,
-                "Consider effect/Number.clamp instead of nested min and max calls. It takes the value and a "
-                "{ minimum, maximum } range; a NaN value is clamped to the minimum, while nested Math.min and "
-                "Math.max return NaN. effect(preferEffectNumber)",
-                377230);
-    }
-}
+/* preferEffectNumber is implemented after the piping-flow analysis helpers. */
+
 
 static void rule_preferSchemaTypeProperty(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindTypeReference) continue;
-        Str text = ctx.sf->text().sub(error_start(ctx.sf, node), error_end(ctx.sf, node));
-        if (!Strings::has_prefix(text, "Schema.Schema.Type")) continue;
-        add_hit(ctx, node,
-                "Do not use `Schema.Schema.Type<typeof X>`. Use `typeof X.Type` instead. "
-                "effect(preferSchemaTypeProperty)",
-                377104);
+        if (node->parent && node->parent->kind == Ast::KindHeritageClause) continue;
+        auto ref = node->as_type_reference_node();
+        if (!ref->type_arguments || len(ref->type_arguments->nodes) != 1) continue;
+        if (!ref->type_name || ref->type_name->kind != Ast::KindQualifiedName) continue;
+        auto outer = ref->type_name->as_qualified_name();
+        if (!outer->right || outer->right->kind != Ast::KindIdentifier) continue;
+        Str property = outer->right->text();
+        static const char* helpers[] = {"Type", "Encoded", "Context", "DecodingServices", "EncodingServices"};
+        bool known = false;
+        for (auto h : helpers) if (property == sstr(h)) { known = true; break; }
+        if (!known) continue;
+        Ast::Node* ns = outer->left;
+        if (ns && ns->kind == Ast::KindQualifiedName) ns = ns->as_qualified_name()->right;
+        if (!ns || ns->kind != Ast::KindIdentifier) continue;
+        Str ns_name = ns->text();
+        const char* allowed_ns = nullptr;
+        if (property == "Type" || property == "Context") {
+            if (ns_name == "Schema") allowed_ns = "Schema";
+        } else if (property == "Encoded") {
+            if (ns_name == "Schema") allowed_ns = "Schema";
+            else if (ns_name == "Codec") allowed_ns = "Codec";
+        } else if (property == "DecodingServices" || property == "EncodingServices") {
+            if (ns_name == "Codec") allowed_ns = "Codec";
+        }
+        if (!allowed_ns || !is_effect_module_api(ctx.c, ns, "Schema", allowed_ns)) continue;
+        auto arg = ref->type_arguments->nodes[0];
+        if (!arg || arg->kind != Ast::KindTypeQuery) continue;
+        auto query = arg->as_type_query_node();
+        if (query->type_arguments && len(query->type_arguments->nodes) > 0) continue;
+        Str helper_text = ctx.sf->text().sub(error_start(ctx.sf, ref->type_name), error_end(ctx.sf, ref->type_name));
+        Str msg = Str("Do not use `") + helper_text + "<typeof X>`. Use `typeof X." + property +
+                  "` instead. effect(preferSchemaTypeProperty)";
+        add_hit(ctx, node, msg, 377104);
     }
 }
-
 static void rule_preferUnsafeConstructor(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
@@ -5319,29 +5361,38 @@ static void rule_preferUnsafeConstructor(RuleContext& ctx) {
 static bool enclosing_effect_generator(Ast::Node* node, Ast::Node*& gen_out) {
     gen_out = nullptr;
     for (auto cur = node; cur; cur = cur->parent) {
-        if (!Ast::is_function_like(cur)) continue;
-        if (!is_generator_callback(cur)) continue;
-        // Name-based detection of Effect.gen/fn generator callbacks.
-        auto parent = cur->parent;
-        while (parent && Ast::is_parenthesized_expression(parent)) parent = parent->parent;
-        if (parent && parent->kind == Ast::KindCallExpression) {
-            auto call = parent->as_call_expression();
-            if (call->expression && call->expression->kind == Ast::KindPropertyAccessExpression) {
-                auto pa = call->expression->as_property_access_expression();
-                if (pa->name() && (pa->name()->text() == "gen" || pa->name()->text() == "fn" ||
-                                   pa->name()->text() == "fnUntraced")) {
-                    if (call->arguments && len(call->arguments->nodes) > 0 && call->arguments->nodes[0] == cur) {
-                        gen_out = cur;
-                        return true;
-                    }
-                }
-            }
-        }
+        if (!Ast::is_function_like(cur) || !is_generator_callback(cur)) continue;
+        if (!function_is_effect_callback(cur)) continue;
+        gen_out = cur;
+        return true;
     }
+    return false;
+}
+static void run_effect_inside_effect_flows(RuleContext& ctx);
+static bool platform_run_main_ref(Checker::Checker* c, Ast::Node* node) {
+    node = skip_parens(node);
+    if (!node) return false;
+    auto sym = reference_symbol_at_node(c, node);
+    if (!sym || sym->name() != "runMain") return false;
+    for (auto d : sym->declarations()) {
+        auto f = Ast::get_source_file_of_node(d);
+        if (!f) continue;
+        Str fn = f->file_name();
+        if (Strings::contains(fn, "/node_modules/@effect/platform-node/") ||
+            Strings::contains(fn, "/node_modules/@effect/platform-bun/") ||
+            Strings::contains(fn, "/node_modules/@effect/platform-browser/"))
+            return true;
+    }
+    return false;
+}
+static bool inside_effect_context_ancestor(Ast::Node* node) {
+    for (auto cur = node; cur; cur = cur->parent)
+        if (Ast::is_function_like(cur) && function_is_effect_callback(cur)) return true;
     return false;
 }
 static void rule_runEffectInsideEffect(RuleContext& ctx) {
     static const char* methods[] = {"runSync", "runSyncExit", "runPromise", "runPromiseExit", "runFork", "runCallback"};
+    run_effect_inside_effect_flows(ctx);
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         auto call = node->as_call_expression();
@@ -7380,119 +7431,6 @@ static void rule_catchRefailToTapError(RuleContext& ctx) {
         }
     }
 }
-static bool expr_is_param_tag(Checker::Checker* c, Ast::Node* expr, Ast::Symbol* ps, bool reason) {
-    expr = skip_parens(expr);
-    if (!expr || expr->kind != Ast::KindPropertyAccessExpression) return false;
-    auto pa = expr->as_property_access_expression();
-    if (!pa->name() || pa->name()->text() != "_tag") return false;
-    auto base = skip_parens(pa->expression);
-    if (reason) {
-        if (!base || base->kind != Ast::KindPropertyAccessExpression) return false;
-        auto bpa = base->as_property_access_expression();
-        if (!bpa->name() || bpa->name()->text() != "reason") return false;
-        return is_param_identifier(c, bpa->expression, ps);
-    }
-    return is_param_identifier(c, base, ps);
-}
-static void rule_catchAllTagDispatchToCatchTag(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (auto& st : steps) {
-            if (!(is_effect_api2(ctx.c, st.callee, "catch") || is_effect_api2(ctx.c, st.callee, "catchAll"))) continue;
-            if (len(st.args) != 1) continue;
-            auto cb = skip_parens(st.args[0]);
-            auto ps = plain_param_symbol_at(ctx.c, cb);
-            if (!ps) continue;
-            auto body = cb->body();
-            if (!body || body->kind != Ast::KindBlock) continue;
-            bool has_tag_switch = false;
-            auto stmts = body->as_block()->statements;
-            if (stmts) {
-                for (auto stmt : stmts->nodes) {
-                    if (!stmt || stmt->kind != Ast::KindSwitchStatement) continue;
-                    auto sw = stmt->as_switch_statement();
-                    if (sw->expression && expr_is_param_tag(ctx.c, sw->expression, ps, false)) {
-                        has_tag_switch = true;
-                        break;
-                    }
-                }
-            }
-            if (!has_tag_switch) continue;
-            add_hit(ctx, st.callee,
-                    "Branching on `error._tag` inside `Effect.catch` hand-rolls tagged error dispatch; use "
-                    "`Effect.catchTag` or `Effect.catchTags`, which re-fail unmatched errors automatically. "
-                    "effect(catchAllTagDispatchToCatchTag)",
-                    377122);
-        }
-    }
-}
-static void rule_catchTagToCatchReason(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (auto& st : steps) {
-            if (!is_effect_api2(ctx.c, st.callee, "catchTag") || len(st.args) != 2) continue;
-            auto cb = skip_parens(st.args[1]);
-            auto ps = plain_param_symbol_at(ctx.c, cb);
-            if (!ps) continue;
-            auto body = cb->body();
-            if (!body) continue;
-            bool has_reason_tag = false;
-            walk(body, [&](Ast::Node* n) {
-                if (has_reason_tag || n->kind != Ast::KindBinaryExpression) return;
-                auto bin = n->as_binary_expression();
-                if (!bin->operator_token ||
-                    (bin->operator_token->kind != Ast::KindEqualsEqualsEqualsToken &&
-                     bin->operator_token->kind != Ast::KindEqualsEqualsToken))
-                    return;
-                if (expr_is_param_tag(ctx.c, bin->left, ps, true) &&
-                    skip_parens(bin->right) &&
-                    skip_parens(bin->right)->kind == Ast::KindStringLiteral)
-                    has_reason_tag = true;
-            });
-            if (!has_reason_tag) continue;
-            add_hit(ctx, st.callee,
-                    "Branching on `error.reason._tag` inside `Effect.catchTag` hand-rolls reason dispatch; use "
-                    "`Effect.catchReason` or `Effect.catchReasons`, which re-fail unmatched reasons automatically. "
-                    "effect(catchTagToCatchReason)",
-                    377110);
-        }
-    }
-}
-static void rule_catchIfTagToCatchTag(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (auto& st : steps) {
-            if (!is_effect_api2(ctx.c, st.callee, "catchIf") || len(st.args) < 2) continue;
-            auto cb = skip_parens(st.args[0]);
-            auto ps = plain_param_symbol_at(ctx.c, cb);
-            if (!ps) continue;
-            auto expr = skip_parens(fn_body_expr(cb));
-            if (!expr || expr->kind != Ast::KindBinaryExpression) continue;
-            auto bin = expr->as_binary_expression();
-            if (!bin->operator_token ||
-                (bin->operator_token->kind != Ast::KindEqualsEqualsEqualsToken &&
-                 bin->operator_token->kind != Ast::KindEqualsEqualsToken))
-                continue;
-            auto right = skip_parens(bin->right);
-            auto left = skip_parens(bin->left);
-            bool match = (expr_is_param_tag(ctx.c, bin->left, ps, false) && right &&
-                          right->kind == Ast::KindStringLiteral) ||
-                         (expr_is_param_tag(ctx.c, bin->right, ps, false) && left &&
-                          left->kind == Ast::KindStringLiteral);
-            if (!match) continue;
-            add_hit(ctx, st.callee,
-                    "Effect.catchTag expresses tagged error recovery more directly than Effect.catchIf with a "
-                    "`_tag` equality predicate. effect(catchIfTagToCatchTag)",
-                    377131);
-        }
-    }
-}
 static bool effect_succeed_option_none(Checker::Checker* c, Ast::Node* expr) {
     expr = skip_parens(expr);
     if (!expr || expr->kind != Ast::KindCallExpression) return false;
@@ -8208,7 +8146,12 @@ static void rule_schemaClassMissingBrand(RuleContext& ctx) {
             }
         }
         if (!matched || !m.self_type || m.brand) continue;
-        bool branded = true; // default brandedSchemaClasses contains all kinds
+        bool branded = true;
+        if (ctx.opts && ctx.opts->has_branded_schema_classes) {
+            branded = false;
+            for (auto configured : ctx.opts->branded_schema_classes)
+                if (configured == sstr(kind)) { branded = true; break; }
+        }
         if (!branded) continue;
         add_hit(ctx, m.self_type,
                 "Add `{ readonly brand: unique symbol }` as the second type argument. Without a brand, TypeScript "
@@ -9158,33 +9101,44 @@ static bool has_leakable_annotation(Checker::Checker* c, Checker::Type* t) {
     }
     for (auto d : sym->declarations()) {
         auto sf = Ast::get_source_file_of_node(d);
-        if (!sf) continue;
-        Str txt = Strings::to_lower(sf->text());
-        if (Strings::contains(txt, "@effect-leakable-service")) return true;
+        if (!sf || d->pos() < 0 || d->end() < d->pos() || d->end() > sf->text().n) continue;
+        Str snippet = Strings::to_lower(sf->text().sub(d->pos(), d->end()));
+        if (Strings::contains(snippet, "@effect-leakable-service")) return true;
+    }
+    return false;
+}
+static bool trivia_expects_leaking(RuleContext& ctx, Ast::Node* node, Str name) {
+    int start = node->pos();
+    int end = error_start(ctx.sf, node);
+    if (start < 0) start = 0;
+    if (end < start) end = start;
+    Str text = ctx.sf->text();
+    if (end > text.n) end = text.n;
+    Str trivia = text.sub(start, end);
+    int from = 0;
+    while (from < trivia.n) {
+        int nl = Strings::index_byte(trivia.from(from), '\n');
+        int stop = nl >= 0 ? from + nl : trivia.n;
+        Str line = trivia.sub(from, stop);
+        int at = Strings::index(line, "@effect-expect-leaking");
+        if (at >= 0) {
+            Str suffix = line.from(at + int(sizeof("@effect-expect-leaking") - 1));
+            if (Strings::contains(suffix, name)) return true;
+        }
+        if (nl < 0) break;
+        from = stop + 1;
     }
     return false;
 }
 static bool has_expect_leaking_comment(RuleContext& ctx, Ast::Node* report_node, Str name) {
     if (!report_node || !name.n) return false;
-    int pos = error_start(ctx.sf, report_node);
-    int line_start = pos;
-    Str text = ctx.sf->text();
-    while (line_start > 0 && text[line_start - 1] != '\n') --line_start;
-    int from = line_start - 1;
-    if (from > 0) from -= 1;
-    int scan_from = line_start > 2000 ? line_start - 2000 : 0;
-    Str window = text.sub(scan_from, line_start);
-    // Find the last comment block before the declaration.
-    int idx = -1;
-    for (int i = 0; i + 1 < window.n; ++i)
-        if (window[i] == '/' && window[i + 1] == '/') idx = i;
-    if (idx < 0) return false;
-    int nl = -1;
-    for (int i = idx; i < window.n; ++i)
-        if (window[i] == '\n') { nl = i; break; }
-    Str comment = nl >= 0 ? window.sub(idx, nl) : window.from(idx);
-    if (!Strings::contains(comment, "@effect-expect-leaking")) return false;
-    return Strings::contains(comment, name);
+    for (auto cur = report_node; cur; cur = cur->parent) {
+        if (trivia_expects_leaking(ctx, cur, name)) return true;
+        if (cur->kind == Ast::KindClassDeclaration || cur->kind == Ast::KindVariableStatement ||
+            cur->kind == Ast::KindExpressionStatement || Ast::is_statement(cur))
+            break;
+    }
+    return false;
 }
 static Slice<Checker::Type*> parse_leaked_requirements(RuleContext& ctx, Checker::Type* shape) {
     Slice<Checker::Type*> out{};
@@ -10991,6 +10945,611 @@ static bool pflow_transformation_narrows_input(Checker::Checker* c, PFlow& flow,
     return signature && c->get_type_predicate_of_signature(signature) != nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// Result dispatch decoding shared by the tagged-dispatch rules.
+struct PFlow; struct PFlowStep;
+static Slice<PFlow> pflow_build_flows(Checker::Checker* c, Ast::SourceFile* sf);
+static bool pen_same_symbol(Checker::Checker* c, Ast::Symbol* a, Ast::Symbol* b);
+
+static Ast::Node* pen_unwrap_dispatch(Ast::Node* n) {
+    for (int depth = 0; n && depth < 32; ++depth) {
+        switch (n->kind) {
+            case Ast::KindParenthesizedExpression: n = n->as_parenthesized_expression()->expression; break;
+            case Ast::KindSatisfiesExpression: n = n->as_satisfies_expression()->expression; break;
+            case Ast::KindAsExpression: n = n->as_as_expression()->expression; break;
+            case Ast::KindNonNullExpression: n = n->as_non_null_expression()->expression; break;
+            case Ast::KindTypeAssertionExpression: n = n->as_type_assertion()->expression; break;
+            default: return n;
+        }
+    }
+    return nullptr;
+}
+static bool pen_string_literal_node(Ast::Node* n, Str& out) {
+    n = pen_unwrap_dispatch(n);
+    if (!n || n->kind != Ast::KindStringLiteral) return false;
+    out = n->text();
+    return true;
+}
+enum PDCondKind { PD_Predicate, PD_SwitchCase };
+struct PDCondition {
+    PDCondKind kind{};
+    Ast::Node* source{};
+    Ast::Node* subject{};
+    Ast::Node* value{};
+    Ast::Node* tag_subject{};
+    Ast::Node* tag_value{};
+};
+struct PDBranch { PDCondition condition{}; Ast::Node* result{}; };
+struct PDispatch { Ast::Node* node{}; Slice<PDBranch> branches{}; Ast::Node* fallback{}; };
+struct PDParsed { Ast::Node* node{}; Slice<Ast::Node*> params{}; Ast::Node* body{}; PDispatch dispatch{}; };
+
+static bool pen_dispatch_tag_subject(Ast::Node* n, Ast::Node*& out) {
+    n = pen_unwrap_dispatch(n);
+    if (!n || n->kind != Ast::KindPropertyAccessExpression) return false;
+    auto pa = n->as_property_access_expression();
+    if (!pa->name() || pa->name()->text() != "_tag") return false;
+    out = pen_unwrap_dispatch(pa->expression);
+    return out != nullptr;
+}
+static bool pen_parse_tag_equality(Ast::Node* n, Ast::Node*& subject, Ast::Node*& value) {
+    n = pen_unwrap_dispatch(n);
+    if (!n || n->kind != Ast::KindBinaryExpression) return false;
+    auto b = n->as_binary_expression();
+    auto op = b->operator_token->kind;
+    if (op != Ast::KindEqualsEqualsToken && op != Ast::KindEqualsEqualsEqualsToken) return false;
+    if (pen_dispatch_tag_subject(b->left, subject)) {
+        value = pen_unwrap_dispatch(b->right);
+        return true;
+    }
+    if (pen_dispatch_tag_subject(b->right, subject)) {
+        value = pen_unwrap_dispatch(b->left);
+        return true;
+    }
+    return false;
+}
+static bool pen_result_dispatch_call(Checker::Checker* c, Ast::Node* node, Ast::Node*& out) {
+    node = pen_unwrap_dispatch(node);
+    if (!node || node->kind != Ast::KindCallExpression || Ast::is_optional_chain(node)) return false;
+    auto call = node->as_call_expression();
+    if (!pen_unwrap_dispatch(call->expression) || Ast::is_optional_chain(call->expression)) return false;
+    auto args = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+    for (auto arg : args) {
+        auto a = pen_unwrap_dispatch(arg);
+        if (!a || a->kind == Ast::KindSpreadElement) return false;
+    }
+    (void)c;
+    out = node;
+    return true;
+}
+static bool pen_parse_tag_match(Checker::Checker* c, Ast::Node* node, Ast::Node*& subject, Ast::Node*& value) {
+    auto predicate = pen_unwrap_dispatch(node);
+    if (!predicate) return false;
+    if (predicate->kind == Ast::KindBinaryExpression) return pen_parse_tag_equality(predicate, subject, value);
+    Ast::Node* call_node = nullptr;
+    if (!pen_result_dispatch_call(c, predicate, call_node)) return false;
+    auto call = call_node->as_call_expression();
+    auto args = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+    auto callee = pen_unwrap_dispatch(call->expression);
+    if (len(args) == 2 && callee && is_effect_module_api(c, callee, "Predicate", "isTagged")) {
+        subject = pen_unwrap_dispatch(args[0]);
+        value = pen_unwrap_dispatch(args[1]);
+        return subject && value;
+    }
+    if (len(args) == 1) {
+        Ast::Node* inner = nullptr;
+        if (!pen_result_dispatch_call(c, callee, inner)) return false;
+        auto ic = inner->as_call_expression();
+        auto iargs = ic->arguments ? Slice<Ast::Node*>(ic->arguments->nodes) : Slice<Ast::Node*>{};
+        auto inner_callee = pen_unwrap_dispatch(ic->expression);
+        if (len(iargs) == 1 && inner_callee &&
+            is_effect_module_api(c, inner_callee, "Predicate", "isTagged")) {
+            subject = pen_unwrap_dispatch(args[0]);
+            value = pen_unwrap_dispatch(iargs[0]);
+            return subject && value;
+        }
+    }
+    return false;
+}
+static bool pen_single_dispatch_return(Slice<Ast::Node*> statements, Ast::Node*& out) {
+    if (len(statements) != 1 || statements[0]->kind != Ast::KindReturnStatement) return false;
+    out = statements[0]->as_return_statement()->expression;
+    return out != nullptr;
+}
+static bool pen_switch_clause_result(Ast::Node* clause, Ast::Node*& out) {
+    auto list = clause->statement_list();
+    if (!list) return false;
+    return pen_single_dispatch_return(Slice<Ast::Node*>(list->nodes), out);
+}
+static bool pen_single_embedded_return(Ast::Node* stmt, Ast::Node*& out) {
+    if (!stmt) return false;
+    if (stmt->kind == Ast::KindReturnStatement) {
+        out = stmt->as_return_statement()->expression;
+        return out != nullptr;
+    }
+    if (stmt->kind == Ast::KindBlock) {
+        auto list = stmt->as_block()->statements;
+        if (!list) return false;
+        return pen_single_dispatch_return(Slice<Ast::Node*>(list->nodes), out);
+    }
+    return false;
+}
+static bool pen_parse_dispatch_conditional(Ast::Node* node, PDispatch& out) {
+    node = pen_unwrap_dispatch(node);
+    if (!node || node->kind != Ast::KindConditionalExpression) return false;
+    auto current = node;
+    while (current && current->kind == Ast::KindConditionalExpression) {
+        auto cond = current->as_conditional_expression();
+        auto when_true = pen_unwrap_dispatch(cond->when_true);
+        if (!when_true || when_true->kind == Ast::KindConditionalExpression) return false;
+        PDBranch br{};
+        br.condition.kind = PD_Predicate;
+        br.condition.source = cond->condition;
+        br.condition.subject = cond->condition;
+        br.result = cond->when_true;
+        out.branches.push(br);
+        auto when_false = pen_unwrap_dispatch(cond->when_false);
+        if (when_false && when_false->kind == Ast::KindConditionalExpression) {
+            current = when_false;
+            continue;
+        }
+        out.fallback = cond->when_false;
+        current = nullptr;
+    }
+    return len(out.branches) > 0 && out.fallback != nullptr;
+}
+static bool pen_parse_dispatch_switch(Ast::Node* node, PDispatch& out) {
+    if (!node || node->kind != Ast::KindSwitchStatement) return false;
+    auto sw = node->as_switch_statement();
+    if (!sw->case_block || sw->case_block->kind != Ast::KindCaseBlock) return false;
+    auto clauses = sw->case_block->as_case_block()->clauses;
+    if (!clauses) return false;
+    Ast::Node* fallback = nullptr;
+    int default_count = 0;
+    for (auto clause : clauses->nodes) {
+        if (!clause) return false;
+        if (clause->kind == Ast::KindDefaultClause) {
+            if (++default_count > 1) return false;
+            if (!pen_switch_clause_result(clause, fallback)) return false;
+        }
+    }
+    out.fallback = fallback;
+    for (auto clause : clauses->nodes) {
+        if (clause->kind != Ast::KindCaseClause && clause->kind != Ast::KindDefaultClause) return false;
+        if (clause->kind == Ast::KindDefaultClause) continue;
+        Ast::Node* result = nullptr;
+        if (!pen_switch_clause_result(clause, result)) return false;
+        auto cc = clause->as_case_clause();
+        if (!cc->expression) return false;
+        PDBranch br{};
+        br.condition.kind = PD_SwitchCase;
+        br.condition.source = clause;
+        br.condition.subject = sw->expression;
+        br.condition.value = cc->expression;
+        br.result = result;
+        out.branches.push(br);
+    }
+    return len(out.branches) > 0;
+}
+static bool pen_parse_dispatch_if_else(Ast::Node* node, PDispatch& out) {
+    if (!node || node->kind != Ast::KindIfStatement) return false;
+    auto current = node;
+    while (current && current->kind == Ast::KindIfStatement) {
+        auto st = current->as_if_statement();
+        Ast::Node* result = nullptr;
+        if (!pen_single_embedded_return(st->then_statement, result)) return false;
+        PDBranch br{};
+        br.condition.kind = PD_Predicate;
+        br.condition.source = st->expression;
+        br.condition.subject = st->expression;
+        br.result = result;
+        out.branches.push(br);
+        if (!st->else_statement) { current = nullptr; continue; }
+        if (st->else_statement->kind == Ast::KindIfStatement) { current = st->else_statement; continue; }
+        out.fallback = nullptr;
+        if (!pen_single_embedded_return(st->else_statement, out.fallback)) return false;
+        current = nullptr;
+    }
+    return len(out.branches) > 0;
+}
+static bool pen_parse_dispatch_sequential_ifs(Slice<Ast::Node*> statements, PDispatch& out) {
+    if (!len(statements)) return false;
+    int stop = len(statements);
+    auto last = statements[stop - 1];
+    if (last->kind == Ast::KindReturnStatement) {
+        out.fallback = last->as_return_statement()->expression;
+        if (!out.fallback) return false;
+        --stop;
+    }
+    if (stop == 0) return false;
+    for (int i = 0; i < stop; ++i) {
+        auto stmt = statements[i];
+        if (!stmt || stmt->kind != Ast::KindIfStatement) return false;
+        auto st = stmt->as_if_statement();
+        if (st->else_statement) return false;
+        Ast::Node* result = nullptr;
+        if (!pen_single_embedded_return(st->then_statement, result)) return false;
+        PDBranch br{};
+        br.condition.kind = PD_Predicate;
+        br.condition.source = st->expression;
+        br.condition.subject = st->expression;
+        br.result = result;
+        out.branches.push(br);
+    }
+    return len(out.branches) > 0;
+}
+static bool pen_parse_result_dispatch(Checker::Checker* c, Ast::Node* node, PDispatch& out) {
+    node = pen_unwrap_dispatch(node);
+    if (!node) return false;
+    out.node = node;
+    if (node->kind == Ast::KindConditionalExpression) return pen_parse_dispatch_conditional(node, out);
+    if (node->kind != Ast::KindBlock) return false;
+    auto list = node->as_block()->statements;
+    if (!list) return false;
+    auto statements = Slice<Ast::Node*>(list->nodes);
+    if (!len(statements)) return false;
+    if (len(statements) == 1) {
+        auto only = statements[0];
+        if (only->kind == Ast::KindSwitchStatement) return pen_parse_dispatch_switch(only, out);
+        if (only->kind == Ast::KindIfStatement) return pen_parse_dispatch_if_else(only, out);
+        if (only->kind == Ast::KindReturnStatement) {
+            auto ret = only->as_return_statement();
+            return ret->expression && pen_parse_dispatch_conditional(ret->expression, out);
+        }
+    }
+    return pen_parse_dispatch_sequential_ifs(statements, out);
+}
+static bool pen_parse_returning_dispatch(Checker::Checker* c, Ast::Node* node, PDParsed& out) {
+    node = pen_unwrap_dispatch(node);
+    if (!node || (node->kind != Ast::KindArrowFunction && node->kind != Ast::KindFunctionExpression))
+        return false;
+    if (len(node->type_parameters()) > 0) return false;
+    auto body = node->body();
+    if (!body) return false;
+    PDispatch dispatch{};
+    if (!pen_parse_result_dispatch(c, body, dispatch)) return false;
+    Slice<Ast::Node*> params{};
+    for (auto p : node->parameters()) params.push(p);
+    out = PDParsed{node, params, body, dispatch};
+    for (int i = 0; i < len(dispatch.branches); ++i) {
+        auto& cond = dispatch.branches[i].condition;
+        if (cond.kind == PD_Predicate) {
+            pen_parse_tag_match(c, cond.subject, cond.tag_subject, cond.tag_value);
+        } else {
+            Ast::Node* subj = nullptr;
+            if (pen_dispatch_tag_subject(cond.subject, subj)) {
+                cond.tag_subject = subj;
+                cond.tag_value = cond.value;
+            }
+        }
+    }
+    return true;
+}
+static bool pen_same_dispatch_ref(Checker::Checker* c, Ast::Node* a, Ast::Node* b) {
+    a = pen_unwrap_dispatch(a);
+    b = pen_unwrap_dispatch(b);
+    if (!a || !b || a->kind != b->kind) return false;
+    if (a == b) return true;
+    if (a->kind == Ast::KindIdentifier)
+        return pen_same_symbol(c, c->get_symbol_at_location(a), c->get_symbol_at_location(b));
+    if (a->kind == Ast::KindPropertyAccessExpression) {
+        auto ap = a->as_property_access_expression(), bp = b->as_property_access_expression();
+        return pen_same_symbol(c, c->get_symbol_at_location(a), c->get_symbol_at_location(b)) &&
+               pen_same_dispatch_ref(c, ap->expression, bp->expression);
+    }
+    if (a->kind == Ast::KindThisKeyword || a->kind == Ast::KindSuperKeyword) return true;
+    return false;
+}
+
+static Slice<Checker::Type*> pen_unroll_union(Checker::Type* t) {
+    Slice<Checker::Type*> out{};
+    if (!t) return out;
+    if (t->flags() & Checker::TypeFlagsUnion) {
+        for (auto part : t->types())
+            for (auto leaf : pen_unroll_union(part)) out.push(leaf);
+    } else {
+        out.push(t);
+    }
+    return out;
+}
+static bool pen_collect_literal_tag_values(Checker::Checker* c, Checker::Type* t, Slice<Str>& tags) {
+    if (!t || !(t->flags() & Checker::TypeFlagsUnion)) return false;
+    for (auto member : pen_unroll_union(t)) {
+        if (!member || (member->flags() & Checker::TypeFlagsNever)) continue;
+        auto tag_type = c->get_type_of_property_of_type(member, "_tag");
+        if (!tag_type || !(tag_type->flags() & Checker::TypeFlagsStringLiteral)) return false;
+        auto lit = tag_type->as_literal_type();
+        if (!lit || !lit->value.is<Str>()) return false;
+        tags.push(as<Str>(lit->value));
+    }
+    return len(tags) > 0;
+}
+static bool pen_tags_contains(Slice<Str> tags, Str value) {
+    for (auto tag : tags) if (tag == value) return true;
+    return false;
+}
+static bool pen_is_effect_expression(Checker::Checker* c, Ast::Node* node) {
+    EffectParts parts{};
+    return strict_effect_type(c, type_at_node(c, node), parts);
+}
+static bool pen_result_dispatch_common_tag_subject(Checker::Checker* c, PDispatch& dispatch, Ast::Node*& out) {
+    if (!len(dispatch.branches)) return false;
+    auto& first = dispatch.branches[0].condition;
+    if (!first.tag_subject || !first.tag_value) return false;
+    auto common = first.tag_subject;
+    for (int i = 1; i < len(dispatch.branches); ++i) {
+        auto& cond = dispatch.branches[i].condition;
+        if (!cond.tag_subject || !cond.tag_value) return false;
+        if (!pen_same_dispatch_ref(c, common, cond.tag_subject)) return false;
+    }
+    out = common;
+    return true;
+}
+static bool pen_is_bare_parameter_tag_reference(Checker::Checker* c, Ast::Node* node, Ast::Symbol* sym) {
+    node = pen_unwrap_dispatch(node);
+    if (!node || node->kind != Ast::KindIdentifier) return false;
+    return pen_same_symbol(c, c->get_symbol_at_location(node), sym);
+}
+static bool pen_catch_reason_tag_reference(Checker::Checker* c, Ast::Node* node, Ast::Symbol* sym, Ast::Node*& root_out) {
+    node = pen_unwrap_dispatch(node);
+    if (!node || node->kind != Ast::KindPropertyAccessExpression) return false;
+    auto pa = node->as_property_access_expression();
+    if (!pa->name() || pa->name()->text() != "reason") return false;
+    auto root = pen_unwrap_dispatch(pa->expression);
+    if (!root || root->kind != Ast::KindIdentifier) return false;
+    if (!pen_same_symbol(c, c->get_symbol_at_location(root), sym)) return false;
+    root_out = root;
+    return true;
+}
+static bool pen_catch_tag_refail_parameter(Checker::Checker* c, Ast::Node* node, Ast::Symbol* sym, Ast::Node*& out) {
+    auto expr = pen_unwrap_dispatch(node);
+    if (!expr || expr->kind != Ast::KindCallExpression) return false;
+    auto call = expr->as_call_expression();
+    auto args = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+    if (len(args) != 1 || !is_effect_module_api(c, call->expression, "Effect", "fail")) return false;
+    auto arg = pen_unwrap_dispatch(args[0]);
+    if (!arg || arg->kind != Ast::KindIdentifier || !pen_same_symbol(c, c->get_symbol_at_location(arg), sym))
+        return false;
+    out = arg;
+    return true;
+}
+
+struct PDCatchReasonBranch { Str tag; Ast::Node* result{}; };
+static bool pen_validate_catch_reason_parameter_uses(Checker::Checker* c, Ast::Node* body, Ast::Symbol* sym,
+                                                     Slice<PDCatchReasonBranch> branches, Ast::Node* fallback_param,
+                                                     Slice<Ast::Node*> dispatch_roots) {
+    Slice<Ast::Node*> nodes = collect_nodes(Ast::get_source_file_of_node(body));
+    // Only inspect nodes within this handler body.
+    for (auto node : nodes) {
+        if (!node || node->kind != Ast::KindIdentifier) continue;
+        if (node->pos() < body->pos() || node->end() > body->end()) continue;
+        if (!pen_same_symbol(c, c->get_symbol_at_location(node), sym)) continue;
+        bool allowed = node == fallback_param;
+        for (auto root : dispatch_roots) if (node == root) { allowed = true; break; }
+        if (!allowed) {
+            for (auto& br : branches)
+                if (br.result && node->pos() >= br.result->pos() && node->end() <= br.result->end()) {
+                    allowed = true;
+                    break;
+                }
+        }
+        if (!allowed) return false;
+    }
+    return true;
+}
+static bool pen_analyze_catch_reason_handler(Checker::Checker* c, Ast::Node* handler) {
+    PDParsed parsed{};
+    if (!pen_parse_returning_dispatch(c, handler, parsed)) return false;
+    if (len(parsed.params) != 1) return false;
+    auto param = parsed.params[0];
+    auto pd = param ? param->as_parameter_declaration() : nullptr;
+    if (!param || param->kind != Ast::KindParameter || !pd->name() || pd->name()->kind != Ast::KindIdentifier)
+        return false;
+    auto param_sym = c->get_symbol_at_location(pd->name());
+    if (!param_sym) return false;
+    if (!len(parsed.dispatch.branches)) return false;
+    Ast::Node* fallback = parsed.dispatch.fallback;
+    if (!fallback) return false;
+    auto param_type = type_at_node(c, pd->name());
+    if (!param_type) return false;
+    auto reason_type = c->get_type_of_property_of_type(param_type, "reason");
+    if (!reason_type) return false;
+    Slice<Str> reason_tags{};
+    if (!pen_collect_literal_tag_values(c, reason_type, reason_tags)) return false;
+    Ast::Node* common = nullptr;
+    if (!pen_result_dispatch_common_tag_subject(c, parsed.dispatch, common)) return false;
+    Slice<PDCatchReasonBranch> reason_branches{};
+    Slice<Ast::Node*> dispatch_roots{};
+    for (auto& br : parsed.dispatch.branches) {
+        Str tag{};
+        if (!pen_string_literal_node(br.condition.tag_value, tag)) return false;
+        if (!pen_tags_contains(reason_tags, tag)) return false;
+        for (auto& prev : reason_branches) if (prev.tag == tag) return false;
+        if (!pen_is_effect_expression(c, br.result)) return false;
+        Ast::Node* root = nullptr;
+        if (!pen_catch_reason_tag_reference(c, br.condition.tag_subject, param_sym, root)) return false;
+        dispatch_roots.push(root);
+        reason_branches.push(PDCatchReasonBranch{tag, br.result});
+    }
+    Ast::Node* fallback_param = nullptr;
+    if (!pen_catch_tag_refail_parameter(c, fallback, param_sym, fallback_param)) return false;
+    if (!pen_validate_catch_reason_parameter_uses(c, parsed.body, param_sym, reason_branches, fallback_param,
+                                                   dispatch_roots))
+        return false;
+    return true;
+}
+
+static void rule_catchAllTagDispatchToCatchTag(RuleContext& ctx) {
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (auto& step : flow.steps) {
+            if (len(step.args) != 1) continue;
+            const char* method = nullptr;
+            if (is_effect_module_api(ctx.c, step.callee, "Effect", "catch")) method = "catch";
+            else if (is_effect_module_api(ctx.c, step.callee, "Effect", "catchAll")) method = "catchAll";
+            if (!method) continue;
+            auto handler = step.args[0];
+            PDParsed parsed{};
+            if (!pen_parse_returning_dispatch(ctx.c, handler, parsed)) continue;
+            if (len(parsed.params) != 1) continue;
+            auto param = parsed.params[0];
+            if (!param || param->kind != Ast::KindParameter) continue;
+            auto pd = param->as_parameter_declaration();
+            if (!pd->name() || pd->name()->kind != Ast::KindIdentifier) continue;
+            auto param_sym = ctx.c->get_symbol_at_location(pd->name());
+            if (!param_sym) continue;
+            auto param_type = type_at_node(ctx.c, pd->name());
+            Slice<Str> tags{};
+            if (!pen_collect_literal_tag_values(ctx.c, param_type, tags)) continue;
+            Ast::Node* tag_subject = nullptr;
+            if (!pen_result_dispatch_common_tag_subject(ctx.c, parsed.dispatch, tag_subject)) continue;
+            if (!pen_is_bare_parameter_tag_reference(ctx.c, tag_subject, param_sym)) continue;
+            Slice<Str> seen{};
+            bool ok = true;
+            for (auto& br : parsed.dispatch.branches) {
+                Str tag{};
+                if (!pen_string_literal_node(br.condition.tag_value, tag) || !pen_tags_contains(tags, tag) ||
+                    pen_tags_contains(seen, tag) || !pen_is_effect_expression(ctx.c, br.result)) {
+                    ok = false;
+                    break;
+                }
+                seen.push(tag);
+            }
+            if (!ok || !parsed.dispatch.fallback) continue;
+            Ast::Node* fail_param = nullptr;
+            if (!pen_catch_tag_refail_parameter(ctx.c, parsed.dispatch.fallback, param_sym, fail_param)) continue;
+            Str param_name = pd->name()->text();
+            Str msg = Str("Branching on `") + param_name + "._tag` inside `Effect." + sstr(method) +
+                      "` hand-rolls tagged error dispatch; use `Effect.catchTag` or `Effect.catchTags`, which re-fail "
+                      "unmatched errors automatically. effect(catchAllTagDispatchToCatchTag)";
+            add_hit(ctx, step.callee, msg, 377122);
+        }
+    }
+}
+
+static void rule_catchTagToCatchReason(RuleContext& ctx) {
+    if (!is_effect_v4(ctx.c)) return;
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (auto& step : flow.steps) {
+            bool catch_tag = is_effect_module_api(ctx.c, step.callee, "Effect", "catchTag");
+            bool catch_tags = is_effect_module_api(ctx.c, step.callee, "Effect", "catchTags");
+            if (!catch_tag && !catch_tags) continue;
+            Ast::Node* handler = nullptr;
+            if (catch_tag) {
+                if (len(step.args) != 2) continue;
+                Str outer_tag{};
+                if (!pen_string_literal_node(step.args[0], outer_tag)) continue;
+                handler = step.args[1];
+            } else {
+                if (len(step.args) != 1) continue;
+                auto cases = pen_unwrap_dispatch(step.args[0]);
+                if (!cases || cases->kind != Ast::KindObjectLiteralExpression) continue;
+                auto props = cases->as_object_literal_expression()->properties;
+                if (!props) continue;
+                for (auto prop_node : props->nodes) {
+                    if (!prop_node || prop_node->kind != Ast::KindPropertyAssignment) continue;
+                    auto prop = prop_node->as_property_assignment();
+                    auto prop_name = prop->name();
+                    if (!prop_name || (prop_name->kind != Ast::KindIdentifier &&
+                                       prop_name->kind != Ast::KindStringLiteral))
+                        continue;
+                    if (!pen_analyze_catch_reason_handler(ctx.c, prop->initializer)) continue;
+                    handler = prop->initializer;
+                    break;
+                }
+                if (!handler) continue;
+            }
+            if (catch_tag && !pen_analyze_catch_reason_handler(ctx.c, handler)) continue;
+            // Recover the handler parameter name for the message.
+            Str param_name = "error";
+            auto h = pen_unwrap_dispatch(handler);
+            if (h && len(h->parameters()) > 0) {
+                auto p = h->parameters()[0];
+                if (p && p->kind == Ast::KindParameter && p->as_parameter_declaration()->name())
+                    param_name = p->as_parameter_declaration()->name()->text();
+            }
+            Str msg = Str("Branching on `") + param_name + ".reason._tag` inside `Effect." +
+                      sstr(catch_tag ? "catchTag" : "catchTags") +
+                      "` hand-rolls reason dispatch; use `Effect.catchReason` or `Effect.catchReasons`, which re-fail "
+                      "unmatched reasons automatically. effect(catchTagToCatchReason)";
+            add_hit(ctx, step.callee, msg, 377110);
+        }
+    }
+}
+
+static void rule_catchIfTagToCatchTag(RuleContext& ctx) {
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (auto& step : flow.steps) {
+            if (len(step.args) != 2 || !is_effect_module_api(ctx.c, step.callee, "Effect", "catchIf")) continue;
+            LazyFn lazy{};
+            if (!parse_lazy_fn(step.args[0], LZ_ATMOST1 | LZ_ATLEAST1, lazy)) continue;
+            auto param = lazy.params[0];
+            if (!param || param->kind != Ast::KindParameter) continue;
+            auto pd = param->as_parameter_declaration();
+            if (!pd->name() || pd->name()->kind != Ast::KindIdentifier) continue;
+            auto param_sym = ctx.c->get_symbol_at_location(pd->name());
+            if (!param_sym || ctx.c->is_symbol_assigned(param_sym)) continue;
+            Ast::Node *tag_subject = nullptr, *tag_value = nullptr;
+            if (!pen_parse_tag_match(ctx.c, lazy.expr, tag_subject, tag_value)) continue;
+            Str tag{};
+            if (!pen_string_literal_node(tag_value, tag)) continue;
+            if (!pen_is_bare_parameter_tag_reference(ctx.c, tag_subject, param_sym)) continue;
+            Slice<Str> tags{};
+            if (!pen_collect_literal_tag_values(ctx.c, type_at_node(ctx.c, pd->name()), tags)) continue;
+            if (!pen_tags_contains(tags, tag)) continue;
+            add_hit(ctx, step.callee,
+                    "Effect.catchTag expresses tagged error recovery more directly than Effect.catchIf with a "
+                    "`_tag` equality predicate. effect(catchIfTagToCatchTag)",
+                    377131);
+        }
+    }
+}
+
+static void run_effect_inside_effect_flows(RuleContext& ctx) {
+    static const char* methods[] = {"runSync", "runSyncExit", "runPromise", "runPromiseExit", "runFork", "runCallback"};
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        Ast::Node* gen = nullptr;
+        bool has_gen = enclosing_effect_generator(flow.node, gen);
+        Ast::Node* nearest_fn = nullptr;
+        for (auto cur = flow.node; cur; cur = cur->parent)
+            if (Ast::is_function_like(cur)) { nearest_fn = cur; break; }
+        for (auto& step : flow.steps) {
+            const char* method = nullptr;
+            for (auto m : methods)
+                if (is_effect_module_api(ctx.c, step.callee, "Effect", m)) { method = m; break; }
+            if (method && has_gen) {
+                Str callee_text = ctx.sf->text().sub(error_start(ctx.sf, step.callee), error_end(ctx.sf, step.callee));
+                bool nested = nearest_fn && nearest_fn != gen;
+                Str msg;
+                i32 code = 0;
+                if (nested) {
+                    msg = Str("`") + callee_text +
+                          "` is called inside an Effect with a separate services invocation. In this context, child "
+                          "Effects run with the surrounding services, which can be accessed through `Effect.context` "
+                          "and `Effect." + sstr(method) + "With`. effect(runEffectInsideEffect)";
+                    code = 377074;
+                } else {
+                    msg = Str("`") + callee_text +
+                          "` is called inside an existing Effect context. Here, the inner Effect can be used "
+                          "directly. effect(runEffectInsideEffect)";
+                    code = 377024;
+                }
+                add_hit(ctx, step.callee, msg, code);
+            }
+            if (platform_run_main_ref(ctx.c, step.callee) && inside_effect_context_ancestor(flow.node)) {
+                Str callee_text = ctx.sf->text().sub(error_start(ctx.sf, step.callee), error_end(ctx.sf, step.callee));
+                Str msg = Str("`") + callee_text +
+                          "` is called inside an existing Effect context and starts a separate root runtime that the "
+                          "surrounding Effect does not own. Return the Effect instead and call `" + callee_text +
+                          "` once at the application entry point. effect(runEffectInsideEffect)";
+                add_hit(ctx, step.callee, msg, 377160);
+            }
+        }
+    }
+}
+
 static void rule_missedPipeableOpportunity(RuleContext& ctx) {
     int min_arg_count = 2;
     if (ctx.opts && ctx.opts->pipeable_min_arg_count > 0) min_arg_count = ctx.opts->pipeable_min_arg_count;
@@ -11021,6 +11580,758 @@ static void rule_missedPipeableOpportunity(RuleContext& ctx) {
             add_hit(ctx, reported_node, copy_str(b.view()), 377050);
             break;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// preferEffectNumber: native port of the upstream numeric-rewrite analysis.
+
+enum PenShape {
+    PEN_Clamp, PEN_Round, PEN_SumAll, PEN_MultiplyAll, PEN_Increment, PEN_Decrement,
+    PEN_Order, PEN_Between, PEN_Divide, PEN_UnchangedStep, PEN_ExtremeMin, PEN_ExtremeMax, PEN_Parse,
+};
+struct PenMatch {
+    PenShape shape{};
+    Ast::Node* node{};
+};
+struct PenPrecision {
+    bool is_constant{};
+    int digits{};
+    Ast::Node* exponent{};
+};
+
+static double pen_parse_literal(Ast::Node* node) {
+    if (!node || node->kind != Ast::KindNumericLiteral) return Math::nan();
+    return JsNum::from_string(node->text());
+}
+static bool pen_numeric_literal_value(Ast::Node* node, double& out) {
+    node = skip_parens(node);
+    if (!node) return false;
+    double sign = 1.0;
+    if (node->kind == Ast::KindPrefixUnaryExpression) {
+        auto p = node->as_prefix_unary_expression();
+        if (p->operator_ == Ast::KindMinusToken && p->operand) {
+            sign = -1.0;
+            node = skip_parens(p->operand);
+        }
+    }
+    if (!node || node->kind != Ast::KindNumericLiteral) return false;
+    double v = pen_parse_literal(node);
+    if (Math::is_na_n(v)) return false;
+    out = sign * v;
+    return true;
+}
+static bool pen_unsigned_literal_is(Ast::Node* node, double want) {
+    node = skip_parens(node);
+    if (!node || node->kind != Ast::KindNumericLiteral) return false;
+    double v = pen_parse_literal(node);
+    return !Math::is_na_n(v) && v == want;
+}
+static bool pen_eval_number(Checker::Checker* c, Ast::Node* node, double& out, int depth = 0) {
+    if (!node || depth > 24) return false;
+    node = skip_parens(node);
+    if (!node) return false;
+    double v = 0;
+    if (node->kind == Ast::KindNumericLiteral) {
+        v = pen_parse_literal(node);
+        if (Math::is_na_n(v)) return false;
+        out = v;
+        return true;
+    }
+    if (node->kind == Ast::KindPrefixUnaryExpression) {
+        auto p = node->as_prefix_unary_expression();
+        if (!pen_eval_number(c, p->operand, v, depth + 1)) return false;
+        if (p->operator_ == Ast::KindMinusToken) { out = -v; return true; }
+        if (p->operator_ == Ast::KindPlusToken) { out = v; return true; }
+        return false;
+    }
+    if (node->kind == Ast::KindBinaryExpression) {
+        auto b = node->as_binary_expression();
+        double l = 0, r = 0;
+        if (!pen_eval_number(c, b->left, l, depth + 1) || !pen_eval_number(c, b->right, r, depth + 1)) return false;
+        switch (b->operator_token->kind) {
+            case Ast::KindPlusToken: out = l + r; return true;
+            case Ast::KindMinusToken: out = l - r; return true;
+            case Ast::KindAsteriskToken: out = l * r; return true;
+            case Ast::KindSlashToken: out = l / r; return true;
+            case Ast::KindAsteriskAsteriskToken: out = JsNum::number_exponentiate(l, r); return true;
+            default: return false;
+        }
+    }
+    if (node->kind == Ast::KindIdentifier) {
+        auto sym = c->get_symbol_at_location(node);
+        if (!sym) return false;
+        auto decl = sym->value_declaration();
+        if (!decl || decl->kind != Ast::KindVariableDeclaration) return false;
+        auto parent = decl->parent;
+        if (!parent || parent->kind != Ast::KindVariableDeclarationList || !(parent->flags & Ast::NodeFlagsConst)) return false;
+        auto init = decl->as_variable_declaration()->initializer;
+        return pen_eval_number(c, init, out, depth + 1);
+    }
+    return false;
+}
+static bool pen_is_js(Ast::Node* node) { return node && Ast::is_in_js_file(node); }
+static bool pen_number_like_type(Checker::Type* t) {
+    if (!t) return false;
+    if (t->flags_ & Checker::TypeFlagsNumberLike) return true;
+    if (t->flags_ & Checker::TypeFlagsUnion) {
+        auto members = t->types();
+        if (!len(members)) return false;
+        for (auto member : members)
+            if (!(member->flags_ & Checker::TypeFlagsNumberLike)) return false;
+        return true;
+    }
+    return false;
+}
+static bool pen_numeric_type(Checker::Type* t, Ast::Node* location, bool& untyped) {
+    if (pen_is_js(location)) { untyped = true; return true; }
+    if (!t) return false;
+    if (t->flags_ & Checker::TypeFlagsAny) { untyped = true; return true; }
+    return pen_number_like_type(t);
+}
+static bool pen_numeric_operand(Checker::Checker* c, Ast::Node* node, bool& untyped, bool& ok) {
+    untyped = false;
+    ok = false;
+    if (!node) return false;
+    if (pen_is_js(node)) { untyped = true; ok = true; return true; }
+    auto t = type_at_node(c, node);
+    ok = pen_numeric_type(t, node, untyped);
+    return ok;
+}
+static bool pen_numeric_operands(Checker::Checker* c, std::initializer_list<Ast::Node*> operands, bool& untyped) {
+    untyped = false;
+    for (auto node : operands) {
+        bool u = false, ok = false;
+        pen_numeric_operand(c, node, u, ok);
+        if (!ok) return false;
+        untyped = untyped || u;
+    }
+    return true;
+}
+static bool pen_same_symbol(Checker::Checker* c, Ast::Symbol* a, Ast::Symbol* b) {
+    return a && b && same_symbol(c, a, b);
+}
+static bool pen_refers_to_parameter(Checker::Checker* c, Ast::Node* node, Ast::Node* param) {
+    node = skip_parens(node);
+    if (!node || node->kind != Ast::KindIdentifier || !param || param->kind != Ast::KindParameter) return false;
+    auto pd = param->as_parameter_declaration();
+    if (!pd->name() || pd->name()->kind != Ast::KindIdentifier) return false;
+    return pen_same_symbol(c, c->get_symbol_at_location(node), c->get_symbol_at_location(pd->name()));
+}
+static bool pen_plain_callback_param(Ast::Node* p) {
+    if (!p || p->kind != Ast::KindParameter || Ast::is_this_parameter(p)) return false;
+    auto pd = p->as_parameter_declaration();
+    if (pd->dot_dot_dot_token || pd->initializer || pd->question_token) return false;
+    return pd->name() && pd->name()->kind == Ast::KindIdentifier;
+}
+static bool pen_same_expression(Checker::Checker* c, Ast::Node* a, Ast::Node* b, int depth = 0) {
+    if (depth > 40) return false;
+    a = skip_parens(a);
+    b = skip_parens(b);
+    if (!a || !b || a->kind != b->kind) return false;
+    switch (a->kind) {
+        case Ast::KindIdentifier: return pen_same_symbol(c, c->get_symbol_at_location(a), c->get_symbol_at_location(b));
+        case Ast::KindThisKeyword: return true;
+        case Ast::KindNumericLiteral: {
+            double av = 0, bv = 0;
+            bool ao = pen_numeric_literal_value(a, av), bo = pen_numeric_literal_value(b, bv);
+            return ao && bo && av == bv;
+        }
+        case Ast::KindPropertyAccessExpression: {
+            auto ap = a->as_property_access_expression(), bp = b->as_property_access_expression();
+            bool aq = ap->question_dot_token != nullptr, bq = bp->question_dot_token != nullptr;
+            if (aq != bq || !ap->name() || !bp->name() || ap->name()->text() != bp->name()->text()) return false;
+            return pen_same_expression(c, ap->expression, bp->expression, depth + 1);
+        }
+        case Ast::KindElementAccessExpression: {
+            auto ae = a->as_element_access_expression(), be = b->as_element_access_expression();
+            bool aq = ae->question_dot_token != nullptr, bq = be->question_dot_token != nullptr;
+            if (aq != bq) return false;
+            return pen_same_expression(c, ae->expression, be->expression, depth + 1) &&
+                   pen_same_expression(c, ae->argument_expression, be->argument_expression, depth + 1);
+        }
+        case Ast::KindCallExpression: {
+            auto ac = a->as_call_expression(), bc = b->as_call_expression();
+            bool aq = ac->question_dot_token != nullptr, bq = bc->question_dot_token != nullptr;
+            if (aq != bq || ac->type_arguments || bc->type_arguments) return false;
+            auto aa = ac->arguments ? Slice<Ast::Node*>(ac->arguments->nodes) : Slice<Ast::Node*>{};
+            auto ba = bc->arguments ? Slice<Ast::Node*>(bc->arguments->nodes) : Slice<Ast::Node*>{};
+            if (len(aa) != len(ba) || !pen_same_expression(c, ac->expression, bc->expression, depth + 1)) return false;
+            for (int i = 0; i < len(aa); ++i)
+                if (!pen_same_expression(c, aa[i], ba[i], depth + 1)) return false;
+            return true;
+        }
+        case Ast::KindBinaryExpression: {
+            auto ab = a->as_binary_expression(), bb = b->as_binary_expression();
+            return ab->operator_token->kind == bb->operator_token->kind &&
+                   pen_same_expression(c, ab->left, bb->left, depth + 1) &&
+                   pen_same_expression(c, ab->right, bb->right, depth + 1);
+        }
+        case Ast::KindPrefixUnaryExpression: {
+            auto ap = a->as_prefix_unary_expression(), bp = b->as_prefix_unary_expression();
+            return ap->operator_ == bp->operator_ &&
+                   pen_same_expression(c, ap->operand, bp->operand, depth + 1);
+        }
+        default: return false;
+    }
+}
+static PFlow* pen_flow_at(Slice<PFlow>& flows, Ast::Node* node) {
+    node = skip_parens(node);
+    if (!node) return nullptr;
+    PFlow* best = nullptr;
+    for (auto& flow : flows) {
+        if (flow.node != node) continue;
+        if (!best || len(flow.steps) > len(best->steps)) best = &flow;
+    }
+    return best;
+}
+static Ast::Node* pen_node_applying_steps_through(PFlow& flow, int index) {
+    if (index + 1 < len(flow.steps)) {
+        auto input = pflow_transformation_input_node(flow, index + 1);
+        if (input) return input;
+    }
+    return flow.node;
+}
+static bool pen_empty_clamp_range(bool inner_is_max, Ast::Node* first, Ast::Node* second, Ast::Node* outer_bound) {
+    double outer = 0;
+    if (!pen_numeric_literal_value(outer_bound, outer)) return false;
+    double a = 0, b = 0;
+    bool ao = pen_numeric_literal_value(first, a), bo = pen_numeric_literal_value(second, b);
+    if (ao == bo) return false;
+    double inner = bo ? b : a;
+    double minimum = outer, maximum = inner;
+    if (inner_is_max) { minimum = inner; maximum = outer; }
+    return minimum > maximum;
+}
+static bool pen_flow_num_min_max(Checker::Checker* c, PFlowStep& step, bool& is_max) {
+    if (len(step.args) != 1) return false;
+    if (is_effect_module_api(c, step.callee, "Number", "max")) { is_max = true; return true; }
+    if (is_effect_module_api(c, step.callee, "Number", "min")) { is_max = false; return true; }
+    return false;
+}
+static bool pen_global_fn(Checker::Checker* c, Ast::Node* node, const char* name) {
+    return is_reference_to_global(c, skip_parens(node), sstr(name));
+}
+static bool pen_is_conversion(Checker::Checker* c, PFlowStep& step) {
+    if (len(step.args) != 0) return false;
+    return pen_global_fn(c, step.callee, "Number") || pen_global_fn(c, step.callee, "parseFloat") ||
+           is_global_member(c, skip_parens(step.callee), sstr("Number"), sstr("parseFloat"));
+}
+static bool pen_is_nan_check(Checker::Checker* c, PFlowStep& step) {
+    if (len(step.args) != 0) return false;
+    return pen_global_fn(c, step.callee, "isNaN") ||
+           is_global_member(c, skip_parens(step.callee), sstr("Number"), sstr("isNaN"));
+}
+static bool pen_is_parsed_const_subject(Checker::Checker* c, Slice<PFlow>& flows, Ast::Node* subject) {
+    subject = skip_parens(subject);
+    if (!subject || subject->kind != Ast::KindIdentifier) return false;
+    auto sym = c->get_symbol_at_location(subject);
+    if (!sym) return false;
+    auto decl = sym->value_declaration();
+    if (!decl || decl->kind != Ast::KindVariableDeclaration) return false;
+    auto parent = decl->parent;
+    if (!parent || parent->kind != Ast::KindVariableDeclarationList || !(parent->flags & Ast::NodeFlagsConst)) return false;
+    auto init = decl->as_variable_declaration()->initializer;
+    auto flow = pen_flow_at(flows, init);
+    if (!flow || !len(flow->steps)) return false;
+    return pen_is_conversion(c, flow->steps[len(flow->steps) - 1]);
+}
+static bool pen_power_of_ten(Checker::Checker* c, Ast::Node* node, PenPrecision& out) {
+    node = skip_parens(node);
+    if (!node) return false;
+    Ast::Node* exponent = nullptr;
+    if (node->kind == Ast::KindBinaryExpression) {
+        auto b = node->as_binary_expression();
+        if (b->operator_token->kind == Ast::KindAsteriskAsteriskToken) {
+            double left = 0;
+            if (pen_eval_number(c, b->left, left) && left == 10.0) exponent = b->right;
+        }
+    } else if (node->kind == Ast::KindCallExpression) {
+        auto call = node->as_call_expression();
+        auto args = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+        double first = 0;
+        if (len(args) == 2 && is_global_member(c, skip_parens(call->expression), sstr("Math"), sstr("pow")) &&
+            args[1]->kind != Ast::KindSpreadElement && pen_eval_number(c, args[0], first) && first == 10.0)
+            exponent = args[1];
+    }
+    if (exponent) {
+        double value = 0;
+        if (pen_eval_number(c, exponent, value)) {
+            if (value >= 1.0 && value <= 22.0 && value == Math::trunc(value)) {
+                out = PenPrecision{true, int(value), nullptr};
+                return true;
+            }
+            return false;
+        }
+        out = PenPrecision{false, 0, skip_parens(exponent)};
+        return true;
+    }
+    double value = 0;
+    if (!pen_eval_number(c, node, value)) return false;
+    double power = 10.0;
+    for (int n = 1; n <= 22; ++n) {
+        if (value == power) { out = PenPrecision{true, n, nullptr}; return true; }
+        power *= 10.0;
+    }
+    return false;
+}
+static bool pen_same_precision(Checker::Checker* c, PenPrecision& a, PenPrecision& b) {
+    if (!a.is_constant && !b.is_constant) return pen_same_expression(c, a.exponent, b.exponent);
+    return a.is_constant && b.is_constant && a.digits == b.digits;
+}
+static bool pen_sum_or_product_reduce(Checker::Checker* c, Ast::Node* start, Ast::Node* reducer, PenShape& shape) {
+    Ast::Kind op{};
+    reducer = skip_parens(reducer);
+    if (is_effect_module_api(c, reducer, "Number", "sum")) {
+        op = Ast::KindPlusToken;
+    } else if (is_effect_module_api(c, reducer, "Number", "multiply")) {
+        op = Ast::KindAsteriskToken;
+    } else {
+        LazyFn lazy{};
+        if (!parse_lazy_fn(reducer, LZ_NONE, lazy) || len(lazy.params) != 2) return false;
+        auto left = lazy.params[0], right = lazy.params[1];
+        if (!pen_plain_callback_param(left) || !pen_plain_callback_param(right)) return false;
+        auto body = skip_parens(lazy.expr);
+        if (!body || body->kind != Ast::KindBinaryExpression) return false;
+        auto binary = body->as_binary_expression();
+        op = binary->operator_token->kind;
+        if (op != Ast::KindPlusToken && op != Ast::KindAsteriskToken) return false;
+        auto first = skip_parens(binary->left), second = skip_parens(binary->right);
+        bool in_order = pen_refers_to_parameter(c, first, left) && pen_refers_to_parameter(c, second, right);
+        bool swapped = pen_refers_to_parameter(c, first, right) && pen_refers_to_parameter(c, second, left);
+        if (!in_order && !swapped) return false;
+        for (auto param : {left, right}) {
+            auto pd = param->as_parameter_declaration();
+            bool u = false, ok = false;
+            pen_numeric_operand(c, pd->name(), u, ok);
+            if (!ok) return false;
+        }
+    }
+    double value = 0;
+    if (!pen_eval_number(c, start, value)) return false;
+    if (op == Ast::KindPlusToken && value == 0.0 && !std::signbit(value)) { shape = PEN_SumAll; return true; }
+    if (op == Ast::KindAsteriskToken && value == 1.0) { shape = PEN_MultiplyAll; return true; }
+    return false;
+}
+static bool pen_step_shape(Checker::Checker* c, Ast::Node* body, Ast::Node* param, PenShape& shape) {
+    body = skip_parens(body);
+    if (!body) return false;
+    if (body->kind == Ast::KindBinaryExpression) {
+        auto b = body->as_binary_expression();
+        if (!pen_refers_to_parameter(c, b->left, param) || !pen_unsigned_literal_is(b->right, 1.0)) return false;
+        if (b->operator_token->kind == Ast::KindPlusToken) { shape = PEN_Increment; return true; }
+        if (b->operator_token->kind == Ast::KindMinusToken || b->operator_token->kind == Ast::KindMinusEqualsToken) {
+            shape = PEN_Decrement;
+            return true;
+        }
+        return false;
+    }
+    if (body->kind == Ast::KindPrefixUnaryExpression) {
+        auto p = body->as_prefix_unary_expression();
+        if (!pen_refers_to_parameter(c, p->operand, param)) return false;
+        if (p->operator_ == Ast::KindPlusPlusToken) { shape = PEN_Increment; return true; }
+        if (p->operator_ == Ast::KindMinusMinusToken) { shape = PEN_Decrement; return true; }
+        return false;
+    }
+    if (body->kind == Ast::KindPostfixUnaryExpression) {
+        auto p = body->as_postfix_unary_expression();
+        if (p->operator_ == Ast::KindPlusPlusToken && pen_refers_to_parameter(c, p->operand, param)) {
+            shape = PEN_UnchangedStep;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct PenAnalyzer {
+    Checker::Checker* c{};
+    Ast::SourceFile* sf{};
+    Slice<PFlow> flows{};
+    Slice<PenMatch> matches{};
+
+    void add(PenShape shape, Ast::Node* node) {
+        if (!node) return;
+        for (auto& m : matches)
+            if (m.shape == shape && m.node == node) return;
+        matches.push(PenMatch{shape, node});
+    }
+
+    void match_num_clamp(PFlow& flow, int index, PFlowStep& step) {
+        bool outer_is_max = false;
+        if (!pen_flow_num_min_max(c, step, outer_is_max)) return;
+        if (!len(step.args)) return;
+        auto inner = pen_flow_at(flows, step.args[0]);
+        if (!inner || len(inner->steps) != 1) return;
+        bool inner_is_max = false;
+        if (!pen_flow_num_min_max(c, inner->steps[0], inner_is_max) || inner_is_max == outer_is_max) return;
+        auto first = pflow_transformation_input_node(*inner, 0);
+        auto second = len(inner->steps[0].args) ? inner->steps[0].args[0] : nullptr;
+        if (!first || !second) return;
+        auto outer_bound = pflow_transformation_input_node(flow, index);
+        if (!outer_bound) return;
+        bool untyped = false;
+        if (!pen_numeric_operands(c, {first, second}, untyped)) return;
+        bool bound_untyped = false;
+        auto input_type = type_at_node(c, outer_bound);
+        if (!pen_numeric_type(input_type, outer_bound, bound_untyped)) return;
+        if (pen_empty_clamp_range(inner_is_max, first, second, outer_bound)) return;
+        add(PEN_Clamp, pen_node_applying_steps_through(flow, index));
+    }
+
+    void match_arr_reduce(PFlow& flow, int index, PFlowStep& step) {
+        if (len(step.args) != 2) return;
+        if (!is_effect_module_api(c, step.callee, "Array", "reduce")) return;
+        PenShape shape{};
+        if (!pen_sum_or_product_reduce(c, step.args[0], step.args[1], shape)) return;
+        add(shape, pen_node_applying_steps_through(flow, index));
+    }
+
+    void match_callback(PFlow& flow, int index, PFlowStep& step, int arg_index, Ast::Node* callback,
+                        bool is_step_subject) {
+        callback = skip_parens(callback);
+        if (!callback || (callback->kind != Ast::KindArrowFunction && callback->kind != Ast::KindFunctionExpression))
+            return;
+        LazyFn lazy{};
+        if (!parse_lazy_fn(callback, LZ_NONE, lazy)) return;
+        if (len(lazy.params) < 1 || len(lazy.params) > 2) return;
+        for (auto p : lazy.params)
+            if (!pen_plain_callback_param(p)) return;
+        auto body = skip_parens(lazy.expr);
+        PenShape shape{};
+        bool descending = false;
+        if (len(lazy.params) == 1) {
+            if (!pen_step_shape(c, body, lazy.params[0], shape)) return;
+        } else {
+            if (!body || body->kind != Ast::KindBinaryExpression) return;
+            auto binary = body->as_binary_expression();
+            if (binary->operator_token->kind != Ast::KindMinusToken) return;
+            auto left = lazy.params[0], right = lazy.params[1];
+            bool in_order = pen_refers_to_parameter(c, binary->left, left) &&
+                            pen_refers_to_parameter(c, binary->right, right);
+            bool swapped = pen_refers_to_parameter(c, binary->left, right) &&
+                           pen_refers_to_parameter(c, binary->right, left);
+            if (!in_order && !swapped) return;
+            descending = swapped;
+            (void)descending;
+            bool sort_api = is_native_method_reference(c, step.callee, "sort", NativeOwnerArray) ||
+                            is_native_method_reference(c, step.callee, "toSorted", NativeOwnerArray) ||
+                            is_effect_module_api(c, step.callee, "Array", "sort");
+            if (!sort_api) return;
+            shape = PEN_Order;
+        }
+        for (auto p : lazy.params) {
+            auto pd = p->as_parameter_declaration();
+            bool u = false, ok = false;
+            pen_numeric_operand(c, pd->name(), u, ok);
+            if (!ok) return;
+        }
+        (void)flow; (void)index; (void)step; (void)arg_index; (void)is_step_subject;
+        add(shape, callback);
+    }
+
+    void match_callbacks(PFlow& flow, int index, PFlowStep& step) {
+        for (int i = 0; i < len(step.args); ++i)
+            match_callback(flow, index, step, i, step.args[i], false);
+        if (index == 0 && step.kind == PF_Call && len(step.args) == 0)
+            match_callback(flow, index, step, 0, flow.subject, true);
+    }
+
+    void match_parse(PFlow& flow) {
+        bool matched = false;
+        for (int i = 0; i + 1 < len(flow.steps); ++i) {
+            if (pen_is_conversion(c, flow.steps[i]) && pen_is_nan_check(c, flow.steps[i + 1])) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched && len(flow.steps) && pen_is_parsed_const_subject(c, flows, flow.subject) &&
+            pen_is_nan_check(c, flow.steps[0]))
+            matched = true;
+        if (matched) add(PEN_Parse, flow.node);
+    }
+
+    void match_flows() {
+        for (auto& flow : flows) {
+            for (int i = 0; i < len(flow.steps); ++i) {
+                match_num_clamp(flow, i, flow.steps[i]);
+                match_arr_reduce(flow, i, flow.steps[i]);
+                match_callbacks(flow, i, flow.steps[i]);
+            }
+            match_parse(flow);
+        }
+    }
+
+    bool math_min_max(Ast::Node* node, Ast::Node*& out_call, bool& is_max) {
+        auto n = skip_parens(node);
+        if (!n || n->kind != Ast::KindCallExpression) return false;
+        auto call = n->as_call_expression();
+        if (is_global_member(c, skip_parens(call->expression), sstr("Math"), sstr("max"))) {
+            out_call = n; is_max = true; return true;
+        }
+        if (is_global_member(c, skip_parens(call->expression), sstr("Math"), sstr("min"))) {
+            out_call = n; is_max = false; return true;
+        }
+        return false;
+    }
+
+    void match_math_call(Ast::Node* node) {
+        Ast::Node* outer = nullptr;
+        bool outer_is_max = false;
+        if (!math_min_max(node, outer, outer_is_max)) return;
+        auto outer_args = outer->as_call_expression()->arguments
+                              ? Slice<Ast::Node*>(outer->as_call_expression()->arguments->nodes)
+                              : Slice<Ast::Node*>{};
+        if (len(outer_args) == 1 && outer_args[0]->kind == Ast::KindSpreadElement) {
+            add(outer_is_max ? PEN_ExtremeMax : PEN_ExtremeMin, outer);
+            return;
+        }
+        if (len(outer_args) != 2 || outer_args[0]->kind == Ast::KindSpreadElement ||
+            outer_args[1]->kind == Ast::KindSpreadElement)
+            return;
+        int inner_index = -1;
+        Ast::Node* inner = nullptr;
+        for (int i = 0; i < 2; ++i) {
+            Ast::Node* candidate = nullptr;
+            bool inner_is_max = false;
+            if (!math_min_max(outer_args[i], candidate, inner_is_max)) continue;
+            auto ca = candidate->as_call_expression()->arguments
+                          ? Slice<Ast::Node*>(candidate->as_call_expression()->arguments->nodes)
+                          : Slice<Ast::Node*>{};
+            if (inner_is_max == outer_is_max || len(ca) != 2 || ca[0]->kind == Ast::KindSpreadElement ||
+                ca[1]->kind == Ast::KindSpreadElement)
+                continue;
+            if (inner) return;
+            inner_index = i;
+            inner = candidate;
+        }
+        if (!inner) return;
+        auto inner_args = inner->as_call_expression()->arguments->nodes;
+        auto outer_bound = outer_args[1 - inner_index];
+        if (pen_empty_clamp_range(!outer_is_max, inner_args[0], inner_args[1], outer_bound)) return;
+        bool untyped = false;
+        if (!pen_numeric_operands(c, {inner_args[0], inner_args[1], outer_bound}, untyped)) return;
+        add(PEN_Clamp, outer);
+    }
+
+    void match_native_reduce(Ast::Node* node) {
+        if (Ast::is_optional_chain(node)) return;
+        auto call = node->as_call_expression();
+        auto args = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+        if (len(args) != 2) return;
+        auto callee = skip_parens(call->expression);
+        if (!callee || callee->kind != Ast::KindPropertyAccessExpression) return;
+        if (!is_native_method_reference(c, callee, "reduce", NativeOwnerArray)) return;
+        PenShape shape{};
+        if (!pen_sum_or_product_reduce(c, args[1], args[0], shape)) return;
+        add(shape, node);
+    }
+
+    void match_round(Ast::Node* node) {
+        auto binary = node->as_binary_expression();
+        if (binary->operator_token->kind != Ast::KindSlashToken) return;
+        auto rounded = skip_parens(binary->left);
+        if (!rounded || rounded->kind != Ast::KindCallExpression) return;
+        auto rc = rounded->as_call_expression();
+        if (!is_global_member(c, skip_parens(rc->expression), sstr("Math"), sstr("round"))) return;
+        auto rargs = rc->arguments ? Slice<Ast::Node*>(rc->arguments->nodes) : Slice<Ast::Node*>{};
+        if (len(rargs) != 1) return;
+        auto product = skip_parens(rargs[0]);
+        if (!product || product->kind != Ast::KindBinaryExpression) return;
+        auto factors = product->as_binary_expression();
+        if (factors->operator_token->kind != Ast::KindAsteriskToken) return;
+        PenPrecision divisor{};
+        if (!pen_power_of_ten(c, binary->right, divisor)) return;
+        Ast::Node* values[2] = {factors->left, factors->right};
+        Ast::Node* scales[2] = {factors->right, factors->left};
+        for (int i = 0; i < 2; ++i) {
+            PenPrecision scale{};
+            if (!pen_power_of_ten(c, scales[i], scale)) continue;
+            if (!pen_same_precision(c, scale, divisor)) continue;
+            bool untyped = false;
+            bool ok = scale.is_constant
+                          ? pen_numeric_operands(c, {values[i]}, untyped)
+                          : pen_numeric_operands(c, {values[i], scale.exponent}, untyped);
+            if (!ok) return;
+            add(PEN_Round, node);
+            return;
+        }
+    }
+
+    struct RangeComparison { Ast::Node* low{}; Ast::Node* high{}; };
+    bool normalized_comparison(Ast::Node* node, bool inclusive, RangeComparison& out) {
+        node = skip_parens(node);
+        if (!node || node->kind != Ast::KindBinaryExpression) return false;
+        auto b = node->as_binary_expression();
+        Ast::Kind lt = inclusive ? Ast::KindLessThanEqualsToken : Ast::KindLessThanToken;
+        Ast::Kind gt = inclusive ? Ast::KindGreaterThanEqualsToken : Ast::KindGreaterThanToken;
+        auto op = b->operator_token->kind;
+        if (op == lt) { out = RangeComparison{b->left, b->right}; return true; }
+        if (op == gt) { out = RangeComparison{b->right, b->left}; return true; }
+        return false;
+    }
+    void match_between(Ast::Node* node) {
+        auto binary = node->as_binary_expression();
+        bool negated = false;
+        if (binary->operator_token->kind == Ast::KindAmpersandAmpersandToken) negated = false;
+        else if (binary->operator_token->kind == Ast::KindBarBarToken) negated = true;
+        else return;
+        RangeComparison first{}, second{};
+        if (!normalized_comparison(binary->left, !negated, first) ||
+            !normalized_comparison(binary->right, !negated, second))
+            return;
+        Ast::Node *value = nullptr, *minimum = nullptr, *maximum = nullptr;
+        if (negated) {
+            if (pen_same_expression(c, first.low, second.high)) {
+                value = first.low; minimum = first.high; maximum = second.low;
+            } else if (pen_same_expression(c, second.low, first.high)) {
+                value = second.low; minimum = second.high; maximum = first.low;
+            } else return;
+        } else if (pen_same_expression(c, first.high, second.low)) {
+            value = first.high; minimum = first.low; maximum = second.high;
+        } else if (pen_same_expression(c, second.high, first.low)) {
+            value = second.high; minimum = second.low; maximum = first.high;
+        } else return;
+        bool untyped = false;
+        if (!pen_numeric_operands(c, {value, minimum, maximum}, untyped)) return;
+        add(PEN_Between, node);
+    }
+
+    void match_divide(Ast::Node* node) {
+        auto cond = node->as_conditional_expression();
+        auto condition = skip_parens(cond->condition);
+        if (!condition || condition->kind != Ast::KindBinaryExpression) return;
+        auto check = condition->as_binary_expression();
+        Ast::Node *division = nullptr, *fallback = nullptr;
+        if (check->operator_token->kind == Ast::KindEqualsEqualsEqualsToken) {
+            division = cond->when_false; fallback = cond->when_true;
+        } else if (check->operator_token->kind == Ast::KindExclamationEqualsEqualsToken) {
+            division = cond->when_true; fallback = cond->when_false;
+        } else return;
+        Ast::Node* divisor = nullptr;
+        if (pen_unsigned_literal_is(check->right, 0.0)) divisor = check->left;
+        else if (pen_unsigned_literal_is(check->left, 0.0)) divisor = check->right;
+        else return;
+        division = skip_parens(division);
+        if (!division || division->kind != Ast::KindBinaryExpression) return;
+        auto div = division->as_binary_expression();
+        if (div->operator_token->kind != Ast::KindSlashToken ||
+            !pen_same_expression(c, div->right, divisor))
+            return;
+        bool untyped = false;
+        if (!pen_numeric_operands(c, {div->left, divisor}, untyped)) return;
+        (void)fallback;
+        add(PEN_Divide, node);
+    }
+
+    void match_expressions() {
+        for (auto node : collect_nodes(sf)) {
+            if (Ast::is_type_node(node)) continue;
+            switch (node->kind) {
+                case Ast::KindCallExpression:
+                    match_math_call(node);
+                    match_native_reduce(node);
+                    break;
+                case Ast::KindBinaryExpression:
+                    match_round(node);
+                    match_between(node);
+                    break;
+                case Ast::KindConditionalExpression:
+                    match_divide(node);
+                    break;
+                default: break;
+            }
+        }
+    }
+
+    void analyze() {
+        match_flows();
+        match_expressions();
+        Slices::sort_func(matches, [](const PenMatch& a, const PenMatch& b) {
+            return error_start(sf, a.node) < error_start(sf, b.node);
+        });
+    }
+};
+
+static void rule_preferEffectNumber(RuleContext& ctx) {
+    PenAnalyzer analyzer{};
+    analyzer.c = ctx.c;
+    analyzer.sf = ctx.sf;
+    analyzer.flows = pflow_build_flows(ctx.c, ctx.sf);
+    analyzer.analyze();
+    for (auto& m : analyzer.matches) {
+        const char* api = "";
+        const char* native = "";
+        const char* caveat = "";
+        switch (m.shape) {
+            case PEN_Clamp:
+                api = "effect/Number.clamp";
+                native = "nested min and max calls";
+                caveat = "It takes the value and a { minimum, maximum } range; a NaN value is clamped to the minimum, while nested Math.min and Math.max return NaN.";
+                break;
+            case PEN_Round:
+                api = "effect/Number.round";
+                native = "Math.round(x * 10 ** n) / 10 ** n";
+                caveat = "It scales by 10 ** precision the same way.";
+                break;
+            case PEN_SumAll:
+                api = "effect/Number.sumAll";
+                native = "a reduce that adds from 0";
+                caveat = "Same result for numbers.";
+                break;
+            case PEN_MultiplyAll:
+                api = "effect/Number.multiplyAll";
+                native = "a reduce that multiplies from 1";
+                caveat = "It returns 0 at the first 0, so a later NaN is ignored.";
+                break;
+            case PEN_Increment:
+                api = "effect/Number.increment";
+                native = "a callback that adds 1";
+                caveat = "Same result for numbers.";
+                break;
+            case PEN_Decrement:
+                api = "effect/Number.decrement";
+                native = "a callback that subtracts 1";
+                caveat = "Same result for numbers.";
+                break;
+            case PEN_Order:
+                api = "effect/Number.Order";
+                native = "a subtraction comparator";
+                caveat = "Wrap it in Order.flip for descending order.";
+                break;
+            case PEN_Between:
+                api = "effect/Number.between";
+                native = "a range check";
+                caveat = "A NaN minimum counts as satisfied, while a comparison with NaN is false.";
+                break;
+            case PEN_Divide:
+                api = "effect/Number.divide";
+                native = "a zero check before a division";
+                caveat = "It returns an Option, None for a 0 divisor; Option.getOrElse supplies the fallback.";
+                break;
+            case PEN_UnchangedStep:
+                api = "effect/Number.increment";
+                native = "a callback returning n++";
+                caveat = "n++ returns n before the increment, so the callback returns its input unchanged.";
+                break;
+            case PEN_ExtremeMax:
+                api = "effect/Array.max with effect/Number.Order";
+                native = "Math.max(...values)";
+                caveat = "Spreading a large array can exceed the argument limit, and an empty array gives -Infinity.";
+                break;
+            case PEN_ExtremeMin:
+                api = "effect/Array.min with effect/Number.Order";
+                native = "Math.min(...values)";
+                caveat = "Spreading a large array can exceed the argument limit, and an empty array gives Infinity.";
+                break;
+            case PEN_Parse:
+                api = "effect/Number.parse";
+                native = "a Number() or parseFloat conversion checked with isNaN";
+                caveat = "It returns an Option, with None replacing NaN.";
+                break;
+        }
+        Str msg = Str("Consider ") + sstr(api) + " instead of " + sstr(native) + ". " + sstr(caveat) +
+                  " effect(preferEffectNumber)";
+        add_hit(ctx, m.node, msg, 377230);
     }
 }
 
