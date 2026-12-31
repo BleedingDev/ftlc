@@ -1031,6 +1031,7 @@ static bool is_undefined_constant(Ast::Node* n) {
     }
     return false;
 }
+static bool is_never_type(Checker::Type* t) { return t && (t->flags_ & Checker::TypeFlagsNever); }
 static bool is_void_type(Checker::Type* t) { return t && (t->flags_ & Checker::TypeFlagsVoid); }
 static bool is_undefined_type(Checker::Type* t) { return t && (t->flags_ & Checker::TypeFlagsUndefined); }
 
@@ -1186,6 +1187,519 @@ static void rule_unnecessaryPipe(RuleContext& ctx) {
     }
 }
 
+
+static bool function_arg_of_effect_api(Checker::Checker* c, Ast::Node* fn, const char** variant) {
+    auto parent = fn->parent;
+    while (parent && Ast::is_parenthesized_expression(parent)) parent = parent->parent;
+    if (!parent || parent->kind != Ast::KindCallExpression) return false;
+    auto call = parent->as_call_expression();
+    auto callee = call->expression;
+    if (len(parent->arguments()) == 0 || parent->arguments()[0] != fn) return false;
+    if (!callee) return false;
+    // Effect.gen(cb)
+    if (is_effect_api(c, callee, "gen")) {
+        if (variant && *variant) *variant = "gen";
+        return true;
+    }
+    if (is_effect_api(c, callee, "fn") || is_effect_api(c, callee, "fnUntraced")) {
+        if (variant && *variant) *variant = "fn";
+        return true;
+    }
+    // Effect.fn("name")(cb): outer call's callee is the Effect.fn(...) call.
+    if (Ast::is_call_expression(callee)) {
+        auto inner = callee->as_call_expression();
+        if (is_effect_api(c, inner->expression, "fn") || is_effect_api(c, inner->expression, "fnUntraced")) {
+            if (variant && *variant) *variant = "fn";
+            return true;
+        }
+    }
+    return false;
+}
+static bool within_node(Ast::Node* node, Ast::Node* ancestor) {
+    for (auto n = node; n; n = n->parent)
+        if (n == ancestor) return true;
+    return false;
+}
+
+static void rule_missingStarInYieldEffectGen(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindYieldExpression) continue;
+        auto y = node->as_yield_expression();
+        if (!y->expression || y->asterisk_token) continue;
+        Ast::Node* fn = nullptr;
+        for (auto cur = node; cur; cur = cur->parent) {
+            if (Ast::is_function_like(cur)) {
+                if (function_arg_of_effect_api(ctx.c, cur, nullptr)) fn = cur;
+                break;
+            }
+        }
+        if (!fn) continue;
+        auto t = ctx.c->get_type_of_expression(y->expression);
+        EffectParts parts;
+        if (!strict_effect_type(ctx.c, t, parts) && !is_stream_type(ctx.c, t)) continue;
+        add_hit(ctx, node,
+                "This uses `yield` for an `Effect` value. `yield*` is the Effect-aware form in this context. "
+                "effect(missingStarInYieldEffectGen)",
+                377008);
+    }
+}
+static void rule_tryCatchInEffectGen(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindTryStatement) continue;
+        Ast::Node* fn = nullptr;
+        for (auto cur = node; cur; cur = cur->parent) {
+            if (Ast::is_function_like(cur)) {
+                if (function_arg_of_effect_api(ctx.c, cur, nullptr)) fn = cur;
+                break;
+            }
+        }
+        if (!fn) continue;
+        add_hit(ctx, node,
+                "This Effect generator contains `try/catch`; in this context, error handling is expressed with Effect "
+                "APIs such as Effect.try, Effect.tryPromise, Effect.catch, Effect.catchTag). "
+                "effect(tryCatchInEffectGen)",
+                377012);
+    }
+}
+static void rule_returnEffectInGen(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindReturnStatement) continue;
+        auto r = node->as_return_statement();
+        if (!r->expression || r->expression->kind == Ast::KindYieldExpression) continue;
+        Ast::Node* fn = nullptr;
+        for (auto cur = node; cur; cur = cur->parent) {
+            if (Ast::is_function_like(cur)) {
+                if (function_arg_of_effect_api(ctx.c, cur, nullptr)) fn = cur;
+                break;
+            }
+        }
+        if (!fn) continue;
+        auto t = ctx.c->get_type_of_expression(r->expression);
+        EffectParts parts;
+        if (!strict_effect_type(ctx.c, t, parts)) continue;
+        add_hit(ctx, node,
+                "This generator returns an Effect-able value directly, which produces a nested `Effect<Effect<...>>`. "
+                "If the intended result is the inner Effect value, `return yield*` represents that form. "
+                "effect(returnEffectInGen)",
+                377014);
+    }
+}
+static void rule_missingReturnYieldStar(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindExpressionStatement) continue;
+        auto expr = node->as_expression_statement()->expression;
+        if (!expr) continue;
+        auto unwrapped = Ast::skip_outer_expressions(expr, Ast::OEKAll);
+        if (!unwrapped || unwrapped->kind != Ast::KindYieldExpression) continue;
+        auto y = unwrapped->as_yield_expression();
+        if (!y->asterisk_token || !y->expression) continue;
+        Ast::Node* fn = nullptr;
+        for (auto cur = node; cur; cur = cur->parent) {
+            if (Ast::is_function_like(cur)) {
+                if (function_arg_of_effect_api(ctx.c, cur, nullptr)) fn = cur;
+                break;
+            }
+        }
+        if (!fn) continue;
+        auto t = ctx.c->get_type_of_expression(y->expression);
+        EffectParts parts;
+        if (!strict_effect_type(ctx.c, t, parts)) continue;
+        if (!is_never_type(parts.a)) continue;
+        add_hit(ctx, unwrapped,
+                "This Effect never succeeds; using `return yield*` preserves a definitive generator exit point for "
+                "type narrowing and tooling support. effect(missingReturnYieldStar)",
+                377006);
+    }
+}
+static void rule_unnecessaryEffectGen(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        auto call = node->as_call_expression();
+        if (!is_effect_api(ctx.c, call->expression, "gen")) continue;
+        if (len(node->arguments()) != 1) continue;
+        auto fn = Ast::skip_parentheses(node->arguments()[0]);
+        if (!fn || !Ast::is_function_like(fn)) continue;
+        auto body = fn->body();
+        if (!body || body->kind != Ast::KindBlock) continue;
+        if (len(body->statements()) != 1) continue;
+        auto stmt = body->statements()[0];
+        Ast::Node* expr = nullptr;
+        if (stmt->kind == Ast::KindReturnStatement) expr = stmt->as_return_statement()->expression;
+        else if (stmt->kind == Ast::KindExpressionStatement) expr = stmt->as_expression_statement()->expression;
+        if (!expr || expr->kind != Ast::KindYieldExpression) continue;
+        auto y = expr->as_yield_expression();
+        if (!y->asterisk_token || !y->expression) continue;
+        add_hit(ctx, node, "This Effect.gen contains a single return statement. effect(unnecessaryEffectGen)", 377017);
+    }
+}
+static void rule_effectFnIife(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        auto outer = node->as_call_expression();
+        if (!outer->expression || outer->expression->kind != Ast::KindCallExpression) continue;
+        auto inner = outer->expression->as_call_expression();
+        auto callee = inner->expression;
+        if (!callee) continue;
+        bool is_fn = is_effect_api(ctx.c, callee, "fn");
+        bool is_untraced = is_effect_api(ctx.c, callee, "fnUntraced");
+        if (!is_fn && !is_untraced) continue;
+        Str module_name = "Effect";
+        Ast::Node* base = callee;
+        if (Ast::is_property_access_expression(base)) {
+            auto pa = base->as_property_access_expression();
+            if (pa->expression && Ast::is_identifier(pa->expression)) module_name = pa->expression->text();
+        }
+        Str variant = sstr(is_untraced ? "fnUntraced" : "fn");
+        Str trace_hint{};
+        if (inner->arguments && len(inner->arguments->nodes) > 0) {
+            auto arg = inner->arguments->nodes[0];
+            if (arg && (arg->kind == Ast::KindStringLiteral || arg->kind == Ast::KindNoSubstitutionTemplateLiteral)) {
+                Str txt = ctx.sf->text().sub(arg->pos(), arg->end());
+                trace_hint = " with Effect.withSpan(" + txt + ") piped in the end to maintain tracing spans";
+            }
+        }
+        Str msg = "`" + module_name + "." + variant +
+                  "` returns a reusable function that can take arguments, but it is invoked immediately here. "
+                  "`Effect.gen` represents the immediate-use form for this pattern" + trace_hint +
+                  ". effect(effectFnIife)";
+        add_hit(ctx, node, msg, 377011);
+    }
+}
+static void rule_preferSucceedSomeOrNone(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        auto call = node->as_call_expression();
+        if (!is_effect_api(ctx.c, call->expression, "succeed")) continue;
+        if (len(node->arguments()) != 1) continue;
+        auto arg = Ast::skip_parentheses(node->arguments()[0]);
+        if (!arg || arg->kind != Ast::KindCallExpression) continue;
+        auto inner = arg->as_call_expression();
+        bool none = is_effect_api(ctx.c, inner->expression, "none");
+        bool some = is_effect_api(ctx.c, inner->expression, "some");
+        if (!none && !some) continue;
+        Str repl = none ? "succeedNone" : "succeedSome";
+        add_hit(ctx, node, "`Effect." + repl + "` expresses this Option success value directly. effect(preferSucceedSomeOrNone)",
+                377117);
+    }
+}
+static bool is_option_some_callback(Checker::Checker* c, Ast::Node* node) {
+    if (!node) return false;
+    node = Ast::skip_parentheses(node);
+    if (!node) return false;
+    if (is_effect_api(c, node, "some")) return true;
+    if (!Ast::is_function_like(node)) return false;
+    if (len(node->parameters()) != 1) return false;
+    auto body = node->body();
+    if (!body || body->kind == Ast::KindBlock) return false;
+    body = Ast::skip_parentheses(body);
+    if (!body || body->kind != Ast::KindCallExpression) return false;
+    auto call = body->as_call_expression();
+    if (!is_effect_api(c, call->expression, "some")) return false;
+    if (len(body->arguments()) != 1) return false;
+    auto arg = Ast::skip_parentheses(body->arguments()[0]);
+    auto param = node->parameters()[0]->name();
+    return arg && param && Ast::is_identifier(arg) && Ast::is_identifier(param) && arg->text() == param->text();
+}
+static void rule_mapSomeToAsSome(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        auto call = node->as_call_expression();
+        // Effect.map(effect, Option.some)
+        if (is_effect_api(ctx.c, call->expression, "map") && len(node->arguments()) == 2) {
+            if (is_option_some_callback(ctx.c, node->arguments()[1]))
+                add_hit(ctx, call->expression,
+                        "`Effect.asSome` expresses wrapping the success value in `Option.some` directly. "
+                        "effect(mapSomeToAsSome)",
+                        377114);
+            continue;
+        }
+        // x.pipe(Effect.map(Option.some))
+        if (Ast::is_property_access_expression(call->expression)) {
+            auto pa = call->expression->as_property_access_expression();
+            if (pa->name() && pa->name()->text() == "pipe") {
+                for (auto arg : node->arguments()) {
+                    if (!Ast::is_call_expression(arg)) continue;
+                    auto m = arg->as_call_expression();
+                    if (!is_effect_api(ctx.c, m->expression, "map")) continue;
+                    if (len(arg->arguments()) == 1 && is_option_some_callback(ctx.c, arg->arguments()[0]))
+                        add_hit(ctx, m->expression,
+                                "`Effect.asSome` expresses wrapping the success value in `Option.some` directly. "
+                                "effect(mapSomeToAsSome)",
+                                377114);
+                }
+            }
+        }
+    }
+}
+static void rule_effectSleepZeroToYieldNow(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        auto call = node->as_call_expression();
+        if (!is_effect_api(ctx.c, call->expression, "sleep")) continue;
+        if (len(node->arguments()) != 1) continue;
+        auto arg = Ast::skip_parentheses(node->arguments()[0]);
+        if (!arg) continue;
+        bool zero = arg->kind == Ast::KindNumericLiteral && arg->text() == "0";
+        if (!zero) continue;
+        add_hit(ctx, call->expression,
+                "Consider `Effect.yieldNow` for cooperative yielding instead of sleeping for zero duration. "
+                "effect(effectSleepZeroToYieldNow)",
+                377142);
+    }
+}
+
+static bool is_string_literal_text(Ast::Node* n, Str want) {
+    return n && n->kind == Ast::KindStringLiteral && n->text() == want;
+}
+static void rule_obsoleteImports(RuleContext& ctx) {
+    static const struct { const char* module; const char* alternative; i32 code; } table[] = {
+        {"@effect/schema/Schema", "Schema", 377128},
+        {"@effect/schema", "Schema", 377128},
+        {"@effect/match", "Match", 377129},
+    };
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindImportDeclaration) continue;
+        auto spec = node->as_import_declaration()->module_specifier;
+        if (!spec || spec->kind != Ast::KindStringLiteral) continue;
+        for (auto& entry : table) {
+            if (spec->text() != sstr(entry.module)) continue;
+            Str m = Str("This module reference imports `") + sstr(entry.module) +
+                    Str("`, which is obsolete in Effect v4. In Effect v4, ") +
+                    sstr(entry.code == 377128 ? "Schema is provided directly by `Schema` from `effect` (or "
+                                                "`effect/Schema`). effect(obsoleteSchemaImport)"
+                                              : "pattern matching is provided directly by `Match` from `effect` (or "
+                                                "`effect/Match`). effect(obsoleteMatchImport)");
+            add_hit(ctx, spec, m, entry.code);
+            break;
+        }
+    }
+}
+static void rule_nodeBuiltinImport(RuleContext& ctx) {
+    static const struct { const char* spec; const char* alt; const char* mod; const char* pkg; } table[] = {
+        {"fs", "FileSystem", "fs", "effect"}, {"node:fs", "FileSystem", "fs", "effect"},
+        {"fs/promises", "FileSystem", "fs", "effect"}, {"node:fs/promises", "FileSystem", "fs", "effect"},
+        {"path", "Path", "path", "effect"}, {"node:path", "Path", "path", "effect"},
+        {"path/posix", "Path", "path", "effect"}, {"node:path/posix", "Path", "path", "effect"},
+        {"path/win32", "Path", "path", "effect"}, {"node:path/win32", "Path", "path", "effect"},
+        {"child_process", "ChildProcess", "child_process", "effect/process"},
+        {"node:child_process", "ChildProcess", "child_process", "effect/process"},
+        {"http", "HttpClient", "http", "effect/http"}, {"node:http", "HttpClient", "http", "effect/http"},
+        {"https", "HttpClient", "https", "effect/http"}, {"node:https", "HttpClient", "https", "effect/http"},
+        {"console", "Console", "console", "effect"}, {"node:console", "Console", "console", "effect"},
+        {"timers", "Effect", "timers", "effect"}, {"node:timers", "Effect", "timers", "effect"},
+        {"timers/promises", "Effect", "timers", "effect"}, {"node:timers/promises", "Effect", "timers", "effect"},
+        {"stream", "Stream", "stream", "effect"}, {"node:stream", "Stream", "stream", "effect"},
+        {"stream/promises", "Stream", "stream", "effect"}, {"node:stream/promises", "Stream", "stream", "effect"},
+        {"stream/web", "Stream", "stream", "effect"}, {"node:stream/web", "Stream", "stream", "effect"},
+        {"crypto", "crypto", "crypto", "effect"}, {"node:crypto", "crypto", "crypto", "effect"},
+    };
+    auto add = [&](Ast::Node* spec) {
+        if (!spec || spec->kind != Ast::KindStringLiteral) return;
+        for (auto& e : table) {
+            if (spec->text() != sstr(e.spec)) continue;
+            Str m = Str("This module reference uses the `") + sstr(e.mod) +
+                    "` module, the corresponding Effect API is `" + sstr(e.alt) + "` from `" + sstr(e.pkg) +
+                    "`. effect(nodeBuiltinImport)";
+            add_hit(ctx, spec, m, 377057);
+            return;
+        }
+    };
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind == Ast::KindImportDeclaration) {
+            add(node->as_import_declaration()->module_specifier);
+        } else if (node->kind == Ast::KindCallExpression) {
+            auto call = node->as_call_expression();
+            if (call->expression && Ast::is_identifier(call->expression) && call->expression->text() == "require" &&
+                len(node->arguments()) == 1)
+                add(node->arguments()[0]);
+        }
+    }
+}
+static void rule_schemaStructWithTag(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        auto call = node->as_call_expression();
+        if (!is_effect_api(ctx.c, call->expression, "Struct")) continue;
+        if (len(node->arguments()) != 1) continue;
+        auto arg = Ast::skip_parentheses(node->arguments()[0]);
+        if (!arg || arg->kind != Ast::KindObjectLiteralExpression) continue;
+        for (auto prop : arg->properties()) {
+            auto name = prop->name();
+            if (name && ((Ast::is_identifier(name) && name->text() == "_tag") ||
+                         (Ast::is_string_literal(name) && name->text() == "_tag"))) {
+                add_hit(ctx, node,
+                        "This `Schema.Struct` includes a `_tag` field. `Schema.TaggedStruct` is the tagged-struct "
+                        "form for this pattern and makes the tag optional in the constructor. "
+                        "effect(schemaStructWithTag)",
+                        377036);
+                break;
+            }
+        }
+    }
+}
+static void rule_effectTryWithoutCatch(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        auto call = node->as_call_expression();
+        Str api{};
+        if (is_effect_api(ctx.c, call->expression, "try")) api = "try";
+        else if (is_effect_api(ctx.c, call->expression, "tryPromise")) api = "tryPromise";
+        else continue;
+        if (len(node->arguments()) != 1) continue;
+        auto arg = Ast::skip_parentheses(node->arguments()[0]);
+        if (!arg || !Ast::is_function_like(arg)) continue;
+        auto t = ctx.c->get_type_of_expression(node);
+        EffectParts parts;
+        if (!strict_effect_type(ctx.c, t, parts)) continue;
+        Str err = ctx.c->type_to_string(parts.e);
+        Str m = Str("Effect.") + api + " is called without a `catch` handler, so failures surface as the generic `" +
+                  err + "`. The object form `{ try, catch }` maps the cause to a typed, domain-specific error. "
+                        "effect(effectTryWithoutCatch)";
+        add_hit(ctx, call->expression, m, 377169);
+    }
+}
+static bool class_extends_expression(Checker::Checker* c, Ast::Node* class_decl, Str api_name, Str object_name) {
+    auto elems = Ast::get_heritage_elements(class_decl, Ast::KindExtendsKeyword);
+    for (auto el : elems) {
+        if (!el) continue;
+        if (el->kind != Ast::KindExpressionWithTypeArguments) continue;
+        auto expr = el->as_expression_with_type_arguments()->expression;
+        if (!expr) continue;
+        // Walk the heritage expression looking for `Object.Api`.
+        bool found = false;
+        walk(expr, [&](Ast::Node* n) {
+            if (found) return;
+            if (Ast::is_property_access_expression(n)) {
+                auto pa = n->as_property_access_expression();
+                if (pa->name() && pa->name()->text() == api_name && pa->expression &&
+                    Ast::is_identifier(pa->expression) && pa->expression->text() == object_name)
+                    found = true;
+            }
+        });
+        if (found) return true;
+    }
+    return false;
+}
+static Ast::Node* class_declaration_of(Checker::Checker* c, Ast::Node* expr) {
+    auto sym = expr ? c->get_symbol_at_location(expr) : nullptr;
+    if (!sym) return nullptr;
+    for (auto d : sym->declarations())
+        if (d && (d->kind == Ast::KindClassDeclaration || d->kind == Ast::KindClassExpression)) return d;
+    return nullptr;
+}
+static void rule_newSchemaClass(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindNewExpression) continue;
+        auto ne = node->as_new_expression();
+        if (!ne->expression) continue;
+        auto cls = class_declaration_of(ctx.c, ne->expression);
+        if (!cls || !class_extends_expression(ctx.c, cls, "Class", "Schema")) continue;
+        auto name = cls->name();
+        Str cls_name = name && Ast::is_identifier(name) ? name->text() : ne->expression->text();
+        Str m = Str("This Schema class is constructed with `new`. `") + cls_name +
+                ".make(...)` can be used to construct the Schema class instance. effect(newSchemaClass)";
+        add_hit(ctx, ne->expression, m, 377094);
+    }
+}
+static void rule_extendsNativeError(RuleContext& ctx) {
+    auto err_symbol = global_symbol(ctx.c, "Error");
+    if (!err_symbol) return;
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindClassDeclaration) continue;
+        auto elems = Ast::get_heritage_elements(node, Ast::KindExtendsKeyword);
+        for (auto el : elems) {
+            if (!el || el->kind != Ast::KindExpressionWithTypeArguments) continue;
+            auto expr = el->as_expression_with_type_arguments()->expression;
+            auto sym = expr ? ctx.c->get_symbol_at_location(expr) : nullptr;
+            if (!same_symbol(ctx.c, err_symbol, sym)) continue;
+            auto name = node->name();
+            Ast::Node* name_node = name;
+            if (!name_node) name_node = node;
+            add_hit(ctx, name_node,
+                    "This class extends the native `Error` type directly. Untagged native errors lose distinction in "
+                    "the Effect failure channel. effect(extendsNativeError)",
+                    377055);
+            break;
+        }
+    }
+}
+static void rule_unnecessaryArrowBlock(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindArrowFunction) continue;
+        auto body = node->body();
+        if (!body || body->kind != Ast::KindBlock) continue;
+        auto stmts = body->statements();
+        if (len(stmts) != 1 || stmts[0]->kind != Ast::KindReturnStatement) continue;
+        auto r = stmts[0]->as_return_statement();
+        if (!r->expression) continue;
+        add_hit(ctx, body,
+                "This arrow function block only returns an expression and can use a concise body. "
+                "effect(unnecessaryArrowBlock)",
+                377084);
+    }
+}
+struct SyncApi { const char* sync; const char* effect; };
+static const SyncApi schema_sync_apis[] = {
+    {"decodeSync", "decodeEffect"}, {"decodeUnknownSync", "decodeUnknownEffect"},
+    {"encodeSync", "encodeEffect"}, {"encodeUnknownSync", "encodeUnknownEffect"},
+};
+static void run_schema_sync(RuleContext& ctx, bool in_effect) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        if (in_effect_context(node) != in_effect) continue;
+        auto call = node->as_call_expression();
+        auto callee = call->expression;
+        if (!callee) continue;
+        for (auto& api : schema_sync_apis) {
+            if (!is_effect_api(ctx.c, callee, sstr(api.sync))) continue;
+            Str callee_text = ctx.sf->text().sub(error_start(ctx.sf, callee), error_end(ctx.sf, callee));
+            Str m = in_effect
+                        ? Str("`") + callee_text + "` is used inside an Effect generator. `Schema." +
+                              sstr(api.effect) +
+                              "` preserves the typed Effect error channel for this operation without throwing. "
+                              "effect(schemaSyncInEffect)"
+                        : Str("`") + callee_text + "` executes synchronously. Use `Schema." + sstr(api.effect) +
+                              "` to compose this operation through Effect without throwing. effect(schemaSync)";
+            add_hit(ctx, callee, m, in_effect ? 377037 : 377130);
+            break;
+        }
+    }
+}
+static void rule_schemaSync(RuleContext& ctx) { run_schema_sync(ctx, false); }
+static void rule_schemaSyncInEffect(RuleContext& ctx) { run_schema_sync(ctx, true); }
+static void rule_unnecessaryFailYieldableError(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindYieldExpression) continue;
+        auto y = node->as_yield_expression();
+        if (!y->asterisk_token || !y->expression) continue;
+        auto expr = Ast::skip_parentheses(y->expression);
+        if (!expr || expr->kind != Ast::KindCallExpression) continue;
+        auto call = expr->as_call_expression();
+        if (!is_effect_api(ctx.c, call->expression, "fail")) continue;
+        if (len(expr->arguments()) != 1) continue;
+        Ast::Node* fn = nullptr;
+        for (auto cur = node; cur; cur = cur->parent) {
+            if (Ast::is_function_like(cur)) {
+                if (function_arg_of_effect_api(ctx.c, cur, nullptr)) fn = cur;
+                break;
+            }
+        }
+        if (!fn) continue;
+        auto arg = Ast::skip_parentheses(expr->arguments()[0]);
+        if (!arg || arg->kind != Ast::KindNewExpression) continue;
+        auto cls = class_declaration_of(ctx.c, arg->as_new_expression()->expression);
+        if (!cls) continue;
+        bool yieldable = class_extends_expression(ctx.c, cls, "TaggedError", "Data") ||
+                         class_extends_expression(ctx.c, cls, "TaggedError", "Schema") ||
+                         class_extends_expression(ctx.c, cls, "Error", "Data") ||
+                         class_extends_expression(ctx.c, cls, "TaggedClass", "Data");
+        if (!yieldable) continue;
+        add_hit(ctx, node,
+                "This `yield* Effect.fail(...)` passes a yieldable error value. `yield*` represents that value "
+                "directly without wrapping it in `Effect.fail`. effect(unnecessaryFailYieldableError)",
+                377019);
+    }
+}
 using RuleFn = void (*)(RuleContext&);
 static RuleFn rule_function(Str name) {
     if (name == "floatingEffect") return rule_floatingEffect;
@@ -1211,6 +1725,25 @@ static RuleFn rule_function(Str name) {
     if (name == "effectMapVoid") return rule_effectMapVoid;
     if (name == "schemaLiteralNonFinite") return rule_schemaLiteralNonFinite;
     if (name == "unnecessaryPipe") return rule_unnecessaryPipe;
+    if (name == "missingStarInYieldEffectGen") return rule_missingStarInYieldEffectGen;
+    if (name == "tryCatchInEffectGen") return rule_tryCatchInEffectGen;
+    if (name == "returnEffectInGen") return rule_returnEffectInGen;
+    if (name == "missingReturnYieldStar") return rule_missingReturnYieldStar;
+    if (name == "unnecessaryEffectGen") return rule_unnecessaryEffectGen;
+    if (name == "effectFnIife") return rule_effectFnIife;
+    if (name == "preferSucceedSomeOrNone") return rule_preferSucceedSomeOrNone;
+    if (name == "mapSomeToAsSome") return rule_mapSomeToAsSome;
+    if (name == "effectSleepZeroToYieldNow") return rule_effectSleepZeroToYieldNow;
+    if (name == "obsoleteSchemaImport" || name == "obsoleteMatchImport") return rule_obsoleteImports;
+    if (name == "nodeBuiltinImport") return rule_nodeBuiltinImport;
+    if (name == "schemaStructWithTag") return rule_schemaStructWithTag;
+    if (name == "effectTryWithoutCatch") return rule_effectTryWithoutCatch;
+    if (name == "newSchemaClass") return rule_newSchemaClass;
+    if (name == "extendsNativeError") return rule_extendsNativeError;
+    if (name == "unnecessaryArrowBlock") return rule_unnecessaryArrowBlock;
+    if (name == "schemaSync") return rule_schemaSync;
+    if (name == "schemaSyncInEffect") return rule_schemaSyncInEffect;
+    if (name == "unnecessaryFailYieldableError") return rule_unnecessaryFailYieldableError;
     return nullptr;
 }
 
