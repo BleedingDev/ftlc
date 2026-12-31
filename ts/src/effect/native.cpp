@@ -1226,11 +1226,32 @@ static bool function_is_effect_callback(Ast::Node* fn) {
     }
     return false;
 }
+static bool function_is_effect_try_object_thunk(Ast::Node* fn) {
+    auto prop = fn->parent;
+    while (prop && Ast::is_parenthesized_expression(prop)) prop = prop->parent;
+    if (!prop || prop->kind != Ast::KindPropertyAssignment) return false;
+    auto pa = prop->as_property_assignment();
+    if (!pa->name() || pa->name()->kind != Ast::KindIdentifier || pa->name()->text() != "try") return false;
+    auto obj = prop->parent;
+    if (!obj || obj->kind != Ast::KindObjectLiteralExpression) return false;
+    auto outer = obj->parent;
+    while (outer && Ast::is_parenthesized_expression(outer)) outer = outer->parent;
+    if (!outer || outer->kind != Ast::KindCallExpression) return false;
+    auto call = outer->as_call_expression();
+    if (!call->expression || !Ast::is_property_access_expression(call->expression)) return false;
+    auto cname = call->expression->as_property_access_expression()->name();
+    if (!cname || (cname->text() != "try" && cname->text() != "tryPromise")) return false;
+    if (!call->arguments || len(call->arguments->nodes) == 0) return false;
+    return skip_parens(call->arguments->nodes[0]) == obj;
+}
 static bool in_effect_context(Ast::Node* node) {
     // Function-like boundaries reset the Effect context; a nested ordinary
     // callback does not inherit the surrounding generator's context.
     for (auto cur = node; cur; cur = cur->parent) {
-        if (Ast::is_function_like(cur)) return function_is_effect_callback(cur);
+        if (Ast::is_function_like(cur)) {
+            if (function_is_effect_callback(cur)) return true;
+            return function_is_effect_try_object_thunk(cur);
+        }
     }
     return false;
 }
@@ -2269,15 +2290,45 @@ static const SyncApi schema_sync_apis[] = {
     {"decodeSync", "decodeEffect"}, {"decodeUnknownSync", "decodeUnknownEffect"},
     {"encodeSync", "encodeEffect"}, {"encodeUnknownSync", "encodeUnknownEffect"},
 };
+static bool is_effect_module_api_via_type(Checker::Checker* c, Ast::Node* node, const char* module, const char* api) {
+    auto t = type_at_node(c, node);
+    if (!t) return false;
+    auto prop = c->get_property_of_type(t, sstr(api));
+    if (!prop) return false;
+    Str mod = sstr(module);
+    for (auto d : prop->declarations()) {
+        auto f = Ast::get_source_file_of_node(d);
+        if (is_effect_module_file(f, mod)) return true;
+    }
+    return false;
+}
+static bool schema_sync_module_method(Checker::Checker* c, Ast::Node* callee, const char* api) {
+    auto reference = skip_parens(callee);
+    if (!reference) return false;
+    if (reference->kind == Ast::KindElementAccessExpression) {
+        auto ea = reference->as_element_access_expression();
+        auto arg = skip_parens(ea->argument_expression);
+        if (!arg || arg->kind != Ast::KindStringLiteral || arg->text() != sstr(api)) return false;
+        if (!ea->expression) return false;
+        static const char* modules[] = {"Schema", "ParseResult", "SchemaParser"};
+        for (auto m : modules)
+            if (is_effect_module_api_via_type(c, ea->expression, m, api)) return true;
+        return false;
+    }
+    static const char* modules[] = {"Schema", "ParseResult", "SchemaParser"};
+    for (auto m : modules)
+        if (is_effect_module_api(c, reference, m, api)) return true;
+    return false;
+}
 static void run_schema_sync(RuleContext& ctx, bool in_effect) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
-        if (in_effect_context(node) != in_effect) continue;
+        if (in_effect && !in_effect_context(node)) continue;
         auto call = node->as_call_expression();
         auto callee = call->expression;
         if (!callee) continue;
         for (auto& api : schema_sync_apis) {
-            if (!is_effect_api(ctx.c, callee, sstr(api.sync))) continue;
+            if (!schema_sync_module_method(ctx.c, callee, api.sync)) continue;
             Str callee_text = ctx.sf->text().sub(error_start(ctx.sf, callee), error_end(ctx.sf, callee));
             Str m = in_effect
                         ? Str("`") + callee_text + "` is used inside an Effect generator. `Schema." +
