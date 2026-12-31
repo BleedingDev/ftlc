@@ -853,6 +853,7 @@ static bool match_context_service_class(Checker::Checker* c, Ast::Node* cls, Ast
 static bool is_effect_module_api(Checker::Checker* c, Ast::Node* node, const char* module, const char* api);
 static bool node_references_symbol(Checker::Checker* c, Ast::Node* node, Ast::Symbol* sym);
 static Ast::Symbol* shorthand_value_symbol(Checker::Checker* c, Ast::Node* shorthand);
+static bool fmif_is_identity_callback(Checker::Checker* c, Ast::Node* callback);
 static Ast::Node* object_literal_property_initializer(Ast::Node* node, const char* name);
 static Checker::Type* type_at_node(Checker::Checker* c, Ast::Node* node) {
     if (!c || !node) return nullptr;
@@ -3350,6 +3351,22 @@ static bool is_effect_api2(Checker::Checker* c, Ast::Node* node, const char* api
 static bool is_function_api(Checker::Checker* c, Ast::Node* node, const char* api) {
     return is_effect_module_api(c, node, "Function", api);
 }
+static bool direct_effect_function_api(Checker::Checker* c, Ast::Node* node, const char* api) {
+    if (!node) return false;
+    auto sym = c->get_symbol_at_location(node);
+    sym = alias_target_of(c, sym);
+    if (!sym) return false;
+    bool in_function_module = false;
+    for (auto d : sym->declarations()) {
+        auto f = Ast::get_source_file_of_node(d);
+        if (is_effect_module_file(f, "Function")) {
+            in_function_module = true;
+            break;
+        }
+    }
+    if (!in_function_module) return false;
+    return is_effect_module_api(c, node, "Function", api);
+}
 static bool is_exit_api(Checker::Checker* c, Ast::Node* node, const char* api) {
     return is_effect_module_api(c, node, "Exit", api);
 }
@@ -3855,9 +3872,23 @@ static void rule_optionMatchBooleanToPredicate(RuleContext& ctx) {
     }
 }
 
+static bool omc_is_undefined_constant(Checker::Checker* c, Ast::Node* n) {
+    n = skip_parens(n);
+    if (!n) return false;
+    if (n->kind == Ast::KindIdentifier && n->text() == "undefined") {
+        auto sym = c->get_symbol_at_location(n);
+        auto g = c->resolve_name(nullptr, sstr("undefined"), Ast::SymbolFlagsValue, nullptr, false, false);
+        return sym && g && same_symbol(c, sym, g);
+    }
+    if (n->kind == Ast::KindVoidExpression) {
+        auto op = skip_parens(n->as_void_expression()->expression);
+        return op && op->kind == Ast::KindNumericLiteral && op->text() == "0";
+    }
+    return false;
+}
 static bool is_null_thunk(Checker::Checker* c, Ast::Node* node) {
     auto n = skip_parens(node);
-    if (is_function_api(c, n, "constNull")) return true;
+    if (direct_effect_function_api(c, n, "constNull")) return true;
     LazyFn lazy{};
     if (!parse_lazy_fn(node, LZ_THUNK, lazy) || lazy.node->type()) return false;
     auto e = skip_parens(lazy.expr);
@@ -3865,10 +3896,10 @@ static bool is_null_thunk(Checker::Checker* c, Ast::Node* node) {
 }
 static bool is_undefined_thunk(Checker::Checker* c, Ast::Node* node) {
     auto n = skip_parens(node);
-    if (is_function_api(c, n, "constUndefined")) return true;
+    if (direct_effect_function_api(c, n, "constUndefined")) return true;
     LazyFn lazy{};
     if (!parse_lazy_fn(node, LZ_THUNK, lazy) || lazy.node->type()) return false;
-    return is_undefined_constant(lazy.expr);
+    return omc_is_undefined_constant(c, lazy.expr);
 }
 static bool option_match_to_array_handlers(Checker::Checker* c, Ast::Node* on_none, Ast::Node* on_some) {
     LazyFn some{};
@@ -3891,48 +3922,6 @@ static bool option_match_to_array_handlers(Checker::Checker* c, Ast::Node* on_no
     auto none_t = c->get_type_of_expression(none_ret);
     auto some_t = c->get_type_of_expression(some_ret);
     return none_t && some_t && !Checker::is_tuple_type(none_t) && !Checker::is_tuple_type(some_t);
-}
-static bool option_match_result_may_be_contextually_typed(Checker::Checker* c, FlowStep& st) {
-    Ast::Node* result = nullptr;
-    if (st.data_first) {
-        result = st.call;
-    } else if (st.call) {
-        auto parent = st.call->parent;
-        if (parent && parent->kind == Ast::KindCallExpression) {
-            auto pc = parent->as_call_expression();
-            if (!pc->type_arguments || len(pc->type_arguments->nodes) == 0) {
-                if (pc->arguments && len(pc->arguments->nodes) > 0 &&
-                    skip_parens(pc->arguments->nodes[len(pc->arguments->nodes) - 1]) == st.call)
-                    result = parent;
-            }
-        }
-    }
-    if (!result) return true;
-    return c->get_contextual_type(result, Checker::ContextFlagsNone) != nullptr;
-}
-static void rule_optionMatchToCombinator(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (auto& st : steps) {
-            OptionHandlers h{};
-            if (!try_parse_match_handlers(ctx.c, st, h)) continue;
-            const char* combinator = nullptr;
-            if (is_identity_callback(ctx.c, h.on_some)) {
-                if (is_null_thunk(ctx.c, h.on_none)) combinator = "getOrNull";
-                else if (is_undefined_thunk(ctx.c, h.on_none)) combinator = "getOrUndefined";
-                else if (!option_match_result_may_be_contextually_typed(ctx.c, st)) combinator = "getOrElse";
-            } else if (option_match_to_array_handlers(ctx.c, h.on_none, h.on_some)) {
-                combinator = "toArray";
-            }
-            if (!combinator) continue;
-            Str msg = Str("`Option.") + sstr(combinator) +
-                      "` expresses this `Option.match` more directly, since its handlers only unwrap the Option or "
-                      "convert it to an array. effect(optionMatchToCombinator)";
-            add_hit(ctx, st.callee, msg, 377241);
-        }
-    }
 }
 
 static bool is_effect_succeed_handler(Checker::Checker* c, Ast::Node* handler) {
@@ -10829,21 +10818,85 @@ static void rule_catchUnfailableEffect(RuleContext& ctx) {
     }
 }
 
-static bool fmif_direct_function_identity(Checker::Checker* c, Ast::Node* node) {
-    if (!node) return false;
-    auto sym = c->get_symbol_at_location(node);
-    sym = alias_target_of(c, sym);
-    if (!sym) return false;
-    bool in_function_module = false;
-    for (auto d : sym->declarations()) {
-        auto f = Ast::get_source_file_of_node(d);
-        if (is_effect_module_file(f, "Function")) {
-            in_function_module = true;
-            break;
+static Ast::Node* omc_call_expression_of_callee(Ast::Node* callee) {
+    auto c = callee;
+    while (c && c->kind == Ast::KindParenthesizedExpression) c = c->as_parenthesized_expression()->expression;
+    if (!c || !c->parent || c->parent->kind != Ast::KindCallExpression) return nullptr;
+    auto call = c->parent->as_call_expression();
+    if (call->expression != c) return nullptr;
+    return c->parent;
+}
+static Ast::Node* omc_result_call(PFlowStep& st) {
+    if (st.kind == PF_DataFirst) return omc_call_expression_of_callee(st.callee);
+    if (st.kind == PF_Call) {
+        auto call = omc_call_expression_of_callee(st.callee);
+        return omc_call_expression_of_callee(call);
+    }
+    if (st.kind == PF_Pipe || st.kind == PF_Pipeable) {
+        auto call = omc_call_expression_of_callee(st.callee);
+        auto arg = call;
+        while (arg && arg->kind == Ast::KindParenthesizedExpression) arg = arg->as_parenthesized_expression()->expression;
+        if (!arg || !arg->parent || arg->parent->kind != Ast::KindCallExpression) return nullptr;
+        auto pipe = arg->parent->as_call_expression();
+        Slice<Ast::Node*> args = pipe->arguments ? Slice<Ast::Node*>(pipe->arguments->nodes) : Slice<Ast::Node*>{};
+        if ((pipe->type_arguments && len(pipe->type_arguments->nodes) > 0) || len(args) == 0 ||
+            args[len(args) - 1] != arg)
+            return nullptr;
+        return arg->parent;
+    }
+    return nullptr;
+}
+static bool option_match_result_may_be_contextually_typed(Checker::Checker* c, PFlowStep& st) {
+    auto result = omc_result_call(st);
+    if (!result) return true;
+    return c->get_contextual_type(result, Checker::ContextFlagsNone) != nullptr;
+}
+static void rule_optionMatchToCombinator(RuleContext& ctx) {
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (int i = 0; i < len(flow.steps); ++i) {
+            auto& st = flow.steps[i];
+            if (len(st.args) != 1 || pflow_step_has_type_arguments(st)) continue;
+            if (!is_option_api(ctx.c, st.callee, "match")) continue;
+            OptionHandlers h{};
+            if (!parse_option_handlers(st.args[0], h, true)) continue;
+            const char* combinator = nullptr;
+            if (fmif_is_identity_callback(ctx.c, h.on_some)) {
+                if (is_null_thunk(ctx.c, h.on_none))
+                    combinator = "getOrNull";
+                else if (is_undefined_thunk(ctx.c, h.on_none))
+                    combinator = "getOrUndefined";
+                else if (!option_match_result_may_be_contextually_typed(ctx.c, st))
+                    combinator = "getOrElse";
+            } else if (option_match_to_array_handlers(ctx.c, h.on_none, h.on_some)) {
+                combinator = "toArray";
+            }
+            if (!combinator) continue;
+            if (st.kind == PF_Call) {
+                auto callback = skip_parens(h.on_some);
+                if (callback && (callback->kind == Ast::KindArrowFunction ||
+                                 callback->kind == Ast::KindFunctionExpression)) {
+                    auto params = callback->parameters();
+                    if (len(params) == 0) continue;
+                    auto pd = params[0] && params[0]->kind == Ast::KindParameter
+                                  ? params[0]->as_parameter_declaration()
+                                  : nullptr;
+                    auto parameter_type = pd && pd->name() ? type_at_node(ctx.c, pd->name()) : nullptr;
+                    if (!parameter_type ||
+                        (parameter_type->flags() & (Checker::TypeFlagsAny | Checker::TypeFlagsUnknown)))
+                        continue;
+                }
+            }
+            Str msg = Str("`Option.") + sstr(combinator) +
+                      "` expresses this `Option.match` more directly, since its handlers only unwrap the Option or "
+                      "convert it to an array. effect(optionMatchToCombinator)";
+            add_hit(ctx, st.callee, msg, 377241);
         }
     }
-    if (!in_function_module) return false;
-    return is_effect_module_api(c, node, "Function", "identity");
+}
+
+static bool fmif_direct_function_identity(Checker::Checker* c, Ast::Node* node) {
+    return direct_effect_function_api(c, node, "identity");
 }
 static bool fmif_is_identity_callback(Checker::Checker* c, Ast::Node* callback) {
     callback = skip_parens(callback);
