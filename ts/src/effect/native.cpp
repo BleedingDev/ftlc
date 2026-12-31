@@ -68,6 +68,20 @@ struct Override {
     Slice<Str> include{};
     Slice<Str> exclude{};
     Collections::OrderedMap<Str, Severity>* severities{};
+    bool has_allowed_unstable{};
+    Slice<Str> allowed_unstable{};
+    bool has_allowed_experimental{};
+    Slice<Str> allowed_experimental{};
+    bool has_allowed_duplicated{};
+    Slice<Str> allowed_duplicated{};
+    bool has_namespace_packages{};
+    Slice<Str> namespace_packages{};
+    bool has_barrel_packages{};
+    Slice<Str> barrel_packages{};
+    bool has_top_level_named_reexports{};
+    bool follow_reexports{};
+    bool has_effect_fn{};
+    Slice<Str> effect_fn{};
 };
 struct Options {
     bool present{};
@@ -185,6 +199,51 @@ static Collections::OrderedMap<Str, Severity>* effective_severities(Options& o, 
         for (auto [k, v] : ov.severities->mp) out->set(k, v);
     }
     return out;
+}
+
+static bool override_matches(Override& ov, Str file_name, Str base_dir) {
+    bool matched = true;
+    if (len(ov.include)) {
+        matched = false;
+        for (auto p : ov.include)
+            if (glob_match_path(p, file_name, base_dir)) {
+                matched = true;
+                break;
+            }
+    }
+    if (matched && len(ov.exclude)) {
+        for (auto p : ov.exclude)
+            if (glob_match_path(p, file_name, base_dir)) {
+                matched = false;
+                break;
+            }
+    }
+    return matched;
+}
+static Slice<Str> normalize_package_list(Slice<Str> in) {
+    Slice<Str> out{};
+    for (auto s : in) {
+        Str v = Strings::to_lower(Strings::trim_space(s));
+        if (v.n) out.push(v);
+    }
+    return out;
+}
+static Options effective_options(Options& o, Str file_name, Str base_dir) {
+    if (!len(o.overrides)) return o;
+    Options eff = o;
+    bool any = false;
+    for (auto& ov : o.overrides) {
+        if (!override_matches(ov, file_name, base_dir)) continue;
+        any = true;
+        if (ov.has_allowed_unstable) eff.allowed_unstable = ov.allowed_unstable;
+        if (ov.has_allowed_experimental) eff.allowed_experimental = ov.allowed_experimental;
+        if (ov.has_allowed_duplicated) eff.allowed_duplicated = ov.allowed_duplicated;
+        if (ov.has_namespace_packages) eff.namespace_packages = normalize_package_list(ov.namespace_packages);
+        if (ov.has_barrel_packages) eff.barrel_packages = normalize_package_list(ov.barrel_packages);
+        if (ov.has_top_level_named_reexports) eff.follow_reexports = ov.follow_reexports;
+        if (ov.has_effect_fn) eff.effect_fn = ov.effect_fn;
+    }
+    return any ? eff : o;
 }
 
 static bool is_geometry_char(char c) {
@@ -384,6 +443,24 @@ struct Options ParseOptions(TsOptions::ParsedCommandLine* cmd) {
                     if (auto opts2 = as<TsOptions::JsonMap*>(m->get_or_zero("options"))) {
                         auto s2 = opts2->get_or_zero("diagnosticSeverity");
                         if (s2 != nullptr && s2.is<TsOptions::JsonMap*>()) ov.severities = parse_severity_map(s2);
+                        auto read_list = [&](const char* key, bool& present, Slice<Str>& out) {
+                            auto v = opts2->get_or_zero(Str(key, int(strlen(key))));
+                            if (v == nullptr) return;
+                            present = true;
+                            out = json_string_list(v);
+                        };
+                        read_list("allowedUnstableApis", ov.has_allowed_unstable, ov.allowed_unstable);
+                        read_list("allowedExperimentalApis", ov.has_allowed_experimental, ov.allowed_experimental);
+                        read_list("allowedDuplicatedPackages", ov.has_allowed_duplicated, ov.allowed_duplicated);
+                        read_list("namespaceImportPackages", ov.has_namespace_packages, ov.namespace_packages);
+                        read_list("barrelImportPackages", ov.has_barrel_packages, ov.barrel_packages);
+                        read_list("effectFn", ov.has_effect_fn, ov.effect_fn);
+                        auto rv = opts2->get_or_zero("topLevelNamedReexports");
+                        if (rv != nullptr && rv.is<Str>()) {
+                            ov.has_top_level_named_reexports = true;
+                            ov.follow_reexports =
+                                Strings::to_lower(Strings::trim_space(as<Str>(rv))) == "follow";
+                        }
                     }
                     o.overrides.push(ov);
                 }
@@ -2213,15 +2290,11 @@ static Str declaration_stability_tag(Ast::SourceFile* sf, Ast::Node* decl) {
     if (!sf || !decl) return {};
     switch (decl->kind) {
         case Ast::KindSourceFile:
-        case Ast::KindExportSpecifier:
         case Ast::KindImportSpecifier:
-        case Ast::KindNamespaceExport:
         case Ast::KindNamespaceImport:
         case Ast::KindImportClause:
         case Ast::KindNamedImports:
         case Ast::KindNamedExports:
-            // JSDoc on `export * as X` / `export { X }` attaches to the
-            // enclosing import/export declaration, not the member symbol.
             return {};
         default: break;
     }
@@ -2383,10 +2456,60 @@ static Ast::Symbol* stability_constant_alias_symbol(Checker::Checker* c, Ast::Sy
     }
     return nullptr;
 }
-static void run_stability_api(RuleContext& ctx, int mode) {
+static Ast::Symbol* reference_symbol_at_node(Checker::Checker* c, Ast::Node* node);
+static bool stability_report_stability(RuleContext& ctx, Ast::Node* range_node, Str fallback_name, StabilityInfo info,
+                                      int mode) {
+    if (!info.tag.n) return false;
+    Str wanted = sstr(mode == 1 ? "experimental" : "unstable");
+    if (info.tag != wanted) return false;
     Slice<Str>& allowed = mode == 1 ? ctx.opts->allowed_experimental : ctx.opts->allowed_unstable;
+    bool allowed_here = false;
+    Str api_name{};
+    stability_api_decision(ctx.c, info.decl, allowed, allowed_here, api_name);
+    if (allowed_here) return false;
+    Str name = api_name.n ? api_name : fallback_name;
+    Str msg = mode == 1
+                  ? Str("`") + name + "` is an experimental API. effect(experimentalApiUsage)"
+                  : Str("`") + name +
+                        "` is an unstable API. Breaking changes may happen between versions. "
+                        "effect(unstableApiUsage)";
+    add_hit(ctx, range_node, msg, mode == 1 ? 377135 : 377136);
+    return true;
+}
+static void stability_check_contextual_object_member(RuleContext& ctx, Ast::Node* node, int mode) {
+    if (!Ast::is_object_literal_element(node)) return;
+    auto parent = node->parent;
+    if (!parent || parent->kind != Ast::KindObjectLiteralExpression) return;
+    auto name_node = node->name();
+    if (!name_node) return;
+    Str pname = Ast::get_text_of_property_name(name_node);
+    if (!pname.n) return;
+    auto* ctype = ctx.c->get_contextual_type(parent, Checker::ContextFlagsNone);
+    if (!ctype) return;
+    Slice<Ast::Symbol*> props{};
+    auto add_prop = [&](Ast::Symbol* prop) {
+        if (!prop) return;
+        for (auto q : props)
+            if (same_symbol(ctx.c, prop, q)) return;
+        props.push(prop);
+    };
+    if (ctype->flags_ & Checker::TypeFlagsUnion) {
+        Slice<Checker::Type*> members = ctype->as_union_type()->types_;
+        for (auto t : members)
+            if (t) add_prop(ctx.c->get_property_of_type(t, pname));
+    } else {
+        add_prop(ctx.c->get_property_of_type(ctype, pname));
+    }
+    for (auto prop : props) {
+        if (prop->value_declaration() == node) continue;
+        StabilityInfo info = declared_stability_of_symbol(ctx.c, prop);
+        if (stability_report_stability(ctx, name_node, pname, info, mode)) break;
+    }
+}
+static void run_stability_api(RuleContext& ctx, int mode) {
     Str wanted = sstr(mode == 1 ? "experimental" : "unstable");
     for (auto node : collect_nodes(ctx.sf)) {
+        stability_check_contextual_object_member(ctx, node, mode);
         if (node->kind != Ast::KindIdentifier) continue;
         if (Ast::is_declaration_name_or_import_property_name(node)) continue;
         StabilityInfo info{};
@@ -2406,9 +2529,7 @@ static void run_stability_api(RuleContext& ctx, int mode) {
                 info = stability_of_declaration(selected_decl);
             }
         }
-        auto resolved_sym = raw_sym;
-        if (resolved_sym && (resolved_sym->flags() & Ast::SymbolFlagsAlias))
-            resolved_sym = ctx.c->resolve_alias(resolved_sym);
+        Ast::Symbol* resolved_sym = reference_symbol_at_node(ctx.c, node);
         if (!selected_decl || (!symbol_has_declaration(raw_sym, selected_decl) &&
                                !symbol_has_declaration(resolved_sym, selected_decl))) {
             if (!info.tag.n) info = declared_stability_of_symbol(ctx.c, raw_sym);
@@ -2416,17 +2537,7 @@ static void run_stability_api(RuleContext& ctx, int mode) {
                 info = declared_stability_of_symbol(ctx.c, resolved_sym);
         }
         if (info.tag != wanted) continue;
-        bool allowed_here = false;
-        Str api_name{};
-        stability_api_decision(ctx.c, info.decl, allowed, allowed_here, api_name);
-        if (allowed_here) continue;
-        Str name = api_name.n ? api_name : node->text();
-        Str msg = mode == 1
-                      ? Str("`") + name + "` is an experimental API. effect(experimentalApiUsage)"
-                      : Str("`") + name +
-                            "` is an unstable API. Breaking changes may happen between versions. "
-                            "effect(unstableApiUsage)";
-        add_hit(ctx, node, msg, mode == 1 ? 377135 : 377136);
+        stability_report_stability(ctx, node, node->text(), info, mode);
     }
 }
 static void rule_unstableApiUsage(RuleContext& ctx) { run_stability_api(ctx, 0); }
@@ -8646,22 +8757,30 @@ static Slice<DuplicatePkg> compute_duplicate_packages(Compiler::Program* prog, O
 struct DupCacheState {
     Compiler::Program* prog{};
     Slice<DuplicatePkg> items{};
+    Slice<Str> allowed{};
     bool ready{};
 };
 static DupCacheState g_dup_cache;
+static bool str_slices_equal(Slice<Str> a, Slice<Str> b) {
+    if (len(a) != len(b)) return false;
+    for (int i = 0; i < len(a); ++i)
+        if (a[i] != b[i]) return false;
+    return true;
+}
 static Slice<DuplicatePkg> duplicate_packages_for(Compiler::Program* prog, Options& opts) {
     {
         EffectNativeLock lock(g_effect_mu);
-        if (g_dup_cache.ready && g_dup_cache.prog == prog) return g_dup_cache.items;
+        if (g_dup_cache.ready && g_dup_cache.prog == prog &&
+            str_slices_equal(g_dup_cache.allowed, opts.allowed_duplicated))
+            return g_dup_cache.items;
     }
     auto items = compute_duplicate_packages(prog, opts);
     EffectNativeLock lock(g_effect_mu);
-    if (!g_dup_cache.ready || g_dup_cache.prog != prog) {
-        g_dup_cache.prog = prog;
-        g_dup_cache.items = items;
-        g_dup_cache.ready = true;
-    }
-    return g_dup_cache.items;
+    g_dup_cache.prog = prog;
+    g_dup_cache.items = items;
+    g_dup_cache.allowed = opts.allowed_duplicated;
+    g_dup_cache.ready = true;
+    return items;
 }
 static void rule_duplicatePackage(RuleContext& ctx) {
     auto entries = duplicate_packages_for(ctx.c->program, *ctx.opts);
@@ -9706,6 +9825,7 @@ static void collect_for_file(Compiler::Program* prog, Ast::SourceFile* sf) {
     if (prog->opts.config && prog->opts.config->config_name() != "")
         base_dir = TsPath::get_directory_path(prog->opts.config->config_name());
     auto* file_severities = effective_severities(opts, sf->file_name(), base_dir);
+    Options file_opts = effective_options(opts, sf->file_name(), base_dir);
     Slice<RelationError> relation_errors = take_relation_errors(sf);
     Slice<Directive*> dirs = collect_directives(sf->text());
     DirectiveSet ds;
@@ -9727,7 +9847,7 @@ static void collect_for_file(Compiler::Program* prog, Ast::SourceFile* sf) {
         if (ds_is_skip_file(ds, name)) continue;
         Slice<Hit> hits{};
         HashMap<Ast::Node*, bool> matched = make_map<Ast::Node*, bool>();
-        RuleContext ctx{c, sf, &hits, &matched, &opts, relation_errors};
+        RuleContext ctx{c, sf, &hits, &matched, &file_opts, relation_errors};
         fn(ctx);
         for (auto& h : hits) {
             int line = Scanner::get_ecma_line_of_position(sf, h.start);
