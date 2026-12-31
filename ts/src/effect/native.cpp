@@ -5921,46 +5921,6 @@ static void rule_failCauseToConstructor(RuleContext& ctx) {
         }
     }
 }
-static void rule_flatMapConditionalToFilterOrFail(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (auto& st : steps) {
-            if (!is_effect_api2(ctx.c, st.callee, "flatMap") || len(st.args) != 1) continue;
-            LazyFn cb{};
-            if (!parse_lazy_fn(st.args[0], LZ_ATMOST1 | LZ_ATLEAST1, cb)) continue;
-            if (!plain_parameter(cb.params[0], nullptr, nullptr)) continue;
-            auto pd = cb.params[0]->as_parameter_declaration();
-            auto ps = ctx.c->get_symbol_at_location(pd->name());
-            auto expr = skip_parens(cb.expr);
-            if (!expr || expr->kind != Ast::KindConditionalExpression) continue;
-            auto ce = expr->as_conditional_expression();
-            auto branch_succeed_identity = [&](Ast::Node* b) -> bool {
-                b = skip_parens(b);
-                if (!b || b->kind != Ast::KindCallExpression) return false;
-                auto c0 = b->as_call_expression();
-                if (!is_effect_api2(ctx.c, c0->expression, "succeed")) return false;
-                if (!c0->arguments || len(c0->arguments->nodes) != 1) return false;
-                auto arg = skip_parens(c0->arguments->nodes[0]);
-                return arg && arg->kind == Ast::KindIdentifier && same_symbol(ctx.c, ps, ctx.c->get_symbol_at_location(arg));
-            };
-            auto branch_fail = [&](Ast::Node* b) -> bool {
-                b = skip_parens(b);
-                if (!b || b->kind != Ast::KindCallExpression) return false;
-                auto c0 = b->as_call_expression();
-                return is_effect_api2(ctx.c, c0->expression, "fail") && c0->arguments && len(c0->arguments->nodes) > 0;
-            };
-            bool matched = (branch_succeed_identity(ce->when_true) && branch_fail(ce->when_false)) ||
-                           (branch_succeed_identity(ce->when_false) && branch_fail(ce->when_true));
-            if (!matched) continue;
-            add_hit(ctx, st.callee,
-                    "`Effect.filterOrFail` expresses this conditional validation more directly than `Effect.flatMap` "
-                    "with an identity `Effect.succeed` branch. effect(flatMapConditionalToFilterOrFail)",
-                    377120);
-        }
-    }
-}
 static bool is_global_error_type(Checker::Checker* c, Checker::Type* t) {
     if (!t || (t->flags_ & (Checker::TypeFlagsAny | Checker::TypeFlagsUnknown))) return false;
     auto error_symbol = c->resolve_name(nullptr, sstr("Error"), Ast::SymbolFlagsType, nullptr, false, false);
@@ -11257,6 +11217,73 @@ static bool pen_is_effect_expression(Checker::Checker* c, Ast::Node* node) {
     EffectParts parts{};
     return strict_effect_type(c, type_at_node(c, node), parts);
 }
+
+static bool pcff_is_identity_succeed(Checker::Checker* c, Ast::Node* expression, Ast::Symbol* parameter_symbol) {
+    expression = skip_parens(expression);
+    if (!expression || expression->kind != Ast::KindCallExpression) return false;
+    auto call = expression->as_call_expression();
+    Slice<Ast::Node*> arguments = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+    if (len(arguments) != 1) return false;
+    if (call->type_arguments && len(call->type_arguments->nodes) > 0) return false;
+    if (!is_effect_api2(c, call->expression, "succeed")) return false;
+    auto argument = skip_parens(arguments[0]);
+    if (!argument || argument->kind != Ast::KindIdentifier) return false;
+    auto actual_symbol = c->get_symbol_at_location(argument);
+    return actual_symbol && parameter_symbol &&
+           c->get_symbol_if_same_reference(actual_symbol, parameter_symbol) != nullptr;
+}
+static Ast::Node* pcff_effect_fail_argument(Checker::Checker* c, Ast::Node* expression) {
+    expression = skip_parens(expression);
+    if (!expression || expression->kind != Ast::KindCallExpression) return nullptr;
+    auto call = expression->as_call_expression();
+    Slice<Ast::Node*> arguments = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+    if (len(arguments) != 1) return nullptr;
+    if (call->type_arguments && len(call->type_arguments->nodes) > 0) return nullptr;
+    if (!is_effect_api2(c, call->expression, "fail")) return nullptr;
+    return arguments[0];
+}
+static bool pcff_is_synchronous_function(Ast::Node* node) {
+    if (!node) return false;
+    if (Ast::combined_modifier_flags(node) & Ast::ModifierFlagsAsync) return false;
+    if (node->kind == Ast::KindFunctionExpression) return node->as_function_expression()->asterisk_token == nullptr;
+    return node->kind == Ast::KindArrowFunction;
+}
+static void rule_flatMapConditionalToFilterOrFail(RuleContext& ctx) {
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (auto& step : flow.steps) {
+            if (len(step.args) != 1 || !is_effect_api2(ctx.c, step.callee, "flatMap")) continue;
+            PDParsed parsed{};
+            if (!pen_parse_returning_dispatch(ctx.c, step.args[0], parsed)) continue;
+            auto& dispatch = parsed.dispatch;
+            if (len(parsed.params) != 1 || len(dispatch.branches) != 1 || !dispatch.fallback) continue;
+            if (dispatch.branches[0].condition.kind != PD_Predicate) continue;
+            if (!pcff_is_synchronous_function(parsed.node)) continue;
+            auto parameter = parsed.params[0];
+            if (!parameter || parameter->kind != Ast::KindParameter) continue;
+            auto pd = parameter->as_parameter_declaration();
+            if (!pd->name() || pd->name()->kind != Ast::KindIdentifier || pd->dot_dot_dot_token || pd->initializer)
+                continue;
+            auto parameter_symbol = ctx.c->get_symbol_at_location(pd->name());
+            if (!parameter_symbol || ctx.c->is_symbol_assigned(parameter_symbol)) continue;
+            auto& branch = dispatch.branches[0];
+            bool branch_identity = pcff_is_identity_succeed(ctx.c, branch.result, parameter_symbol);
+            bool fallback_identity = pcff_is_identity_succeed(ctx.c, dispatch.fallback, parameter_symbol);
+            if (branch_identity == fallback_identity) continue;
+            auto fallback = branch_identity ? dispatch.fallback : branch.result;
+            bool is_fail = pcff_effect_fail_argument(ctx.c, fallback) != nullptr;
+            if (!is_fail) {
+                EffectParts parts{};
+                if (!effect_type(ctx.c, type_at_node(ctx.c, fallback), parts)) continue;
+            }
+            Str msg = Str("`Effect.") + sstr(is_fail ? "filterOrFail" : "filterOrElse") +
+                      "` expresses this conditional validation more directly than `Effect.flatMap` with an "
+                      "identity `Effect.succeed` branch. effect(flatMapConditionalToFilterOrFail)";
+            add_hit(ctx, step.callee, msg, 377120);
+        }
+    }
+}
+
 static bool pen_result_dispatch_common_tag_subject(Checker::Checker* c, PDispatch& dispatch, Ast::Node*& out) {
     if (!len(dispatch.branches)) return false;
     auto& first = dispatch.branches[0].condition;
