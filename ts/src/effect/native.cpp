@@ -4495,55 +4495,7 @@ static void rule_catchToIgnore(RuleContext& ctx) {
     }
 }
 
-static void rule_catchUnfailableEffect(RuleContext& ctx) {
-    static const char* catches[] = {"catch", "catchAll", "catchIf", "catchSome", "catchTag", "catchTags"};
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (int i = 0; i < len(steps); ++i) {
-            auto& st = steps[i];
-            bool is_catch = false;
-            for (auto name : catches)
-                if (is_effect_api2(ctx.c, st.callee, name)) { is_catch = true; break; }
-            if (!is_catch) continue;
-            Checker::Type* input = nullptr;
-            if (!step_input_type(ctx.c, steps.p, len(steps), i, subject, input)) continue;
-            EffectParts parts{};
-            if (!effect_type(ctx.c, input, parts)) continue;
-            if (!parts.e || !(parts.e->flags() & Checker::TypeFlagsNever)) continue;
-            add_hit(ctx, st.callee,
-                    "The previous Effect does not fail, so this error-handling branch will never run. "
-                    "effect(catchUnfailableEffect)",
-                    377009);
-        }
-    }
-}
 
-static void rule_flatMapIdentityToFlatten(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (int i = 0; i < len(steps); ++i) {
-            auto& st = steps[i];
-            if (!is_effect_api2(ctx.c, st.callee, "flatMap") || len(st.args) != 1) continue;
-            if (step_has_explicit_type_args(st)) continue;
-            if (!is_identity_callback(ctx.c, st.args[0])) continue;
-            Checker::Type* input = nullptr;
-            if (!step_input_type(ctx.c, steps.p, len(steps), i, subject, input)) continue;
-            EffectParts outer{};
-            if (!effect_type(ctx.c, input, outer)) continue;
-            if (!outer.a || (outer.a->flags() & (Checker::TypeFlagsAny | Checker::TypeFlagsNever))) continue;
-            EffectParts inner{};
-            if (!effect_type(ctx.c, outer.a, inner)) continue;
-            add_hit(ctx, st.callee,
-                    "`Effect.flatten` expresses this unwrapping more directly than `Effect.flatMap` with an identity "
-                    "callback. effect(flatMapIdentityToFlatten)",
-                    377151);
-        }
-    }
-}
 
 static void rule_flatMapIgnoredParamToAndThen(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
@@ -5278,29 +5230,68 @@ static void rule_runEffectInsideEffect(RuleContext& ctx) {
     }
 }
 
+static bool ueta_parse_channels(Checker::Checker* c, Ast::Node* node, Checker::Type*& e, Checker::Type*& r) {
+    auto t = type_at_node(c, node);
+    if (!t) return false;
+    auto sym = t->symbol();
+    if (sym && sym->name() == "Effect") {
+        EffectParts parts{};
+        if (effect_type(c, t, parts)) {
+            e = parts.e;
+            r = parts.r;
+            return true;
+        }
+    }
+    if (sym && sym->name() == "Stream") {
+        EffectParts parts{};
+        if (effect_type(c, t, parts)) {
+            e = parts.e;
+            r = parts.r;
+            return true;
+        }
+    }
+    LayerParts lp{};
+    if (layer_type(c, t, lp)) {
+        e = lp.e;
+        r = lp.r_in;
+        return true;
+    }
+    EffectParts parts{};
+    if (effect_type(c, t, parts)) {
+        e = parts.e;
+        r = parts.r;
+        return true;
+    }
+    return false;
+}
+static bool ueta_is_any(Checker::Type* t) {
+    return t && (t->flags() & Checker::TypeFlagsAny);
+}
 static void rule_unsafeEffectTypeAssertion(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindAsExpression) continue;
-        auto as = node->as_as_expression();
-        auto src_t = as->expression ? ctx.c->get_type_of_expression(as->expression) : nullptr;
-        auto dst_t = as->type ? ctx.c->get_type_from_type_node(as->type) : nullptr;
-        EffectParts src{}, dst{};
-        if (!strict_effect_type(ctx.c, src_t, src) || !strict_effect_type(ctx.c, dst_t, dst)) continue;
-        bool narrowed = false;
-        if (src.e && dst.e) {
-            if (!ctx.c->is_type_assignable_to(src.e, dst.e)) narrowed = true;
-        }
-        if (src.r && dst.r) {
-            if (!ctx.c->is_type_assignable_to(src.r, dst.r)) narrowed = true;
-        }
-        if (!narrowed) continue;
+        if (node->kind != Ast::KindAsExpression && node->kind != Ast::KindTypeAssertionExpression) continue;
+        Ast::Node* expr = nullptr;
+        if (node->kind == Ast::KindAsExpression)
+            expr = node->as_as_expression()->expression;
+        else
+            expr = node->as_type_assertion()->expression;
+        if (!expr) continue;
+        Checker::Type* original_e = nullptr;
+        Checker::Type* original_r = nullptr;
+        if (!ueta_parse_channels(ctx.c, expr, original_e, original_r)) continue;
+        Checker::Type* asserted_e = nullptr;
+        Checker::Type* asserted_r = nullptr;
+        if (!ueta_parse_channels(ctx.c, node, asserted_e, asserted_r)) continue;
+        bool unsound = false;
+        if (!ueta_is_any(original_e) && !ctx.c->is_type_assignable_to(original_e, asserted_e)) unsound = true;
+        if (!ueta_is_any(original_r) && !ctx.c->is_type_assignable_to(original_r, asserted_r)) unsound = true;
+        if (!unsound) continue;
         add_hit(ctx, node,
                 "This type assertion unsafely narrows the error or requirements channels. "
                 "effect(unsafeEffectTypeAssertion)",
                 377075);
     }
 }
-
 static void rule_yieldInCallArgument(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindYieldExpression) continue;
@@ -10768,6 +10759,102 @@ static void rule_provideLayerSucceedToProvideService(RuleContext& ctx) {
         }
     }
 }
+
+static void rule_catchUnfailableEffect(RuleContext& ctx) {
+    static const char* catches[] = {"catch", "catchAll", "catchIf", "catchSome", "catchTag", "catchTags"};
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (int i = 0; i < len(flow.steps); ++i) {
+            auto& st = flow.steps[i];
+            bool is_catch = false;
+            for (auto name : catches)
+                if (is_effect_api2(ctx.c, st.callee, name)) {
+                    is_catch = true;
+                    break;
+                }
+            if (!is_catch) continue;
+            Checker::Type* input = nullptr;
+            if (i == 0)
+                input = flow.subject_type ? flow.subject_type : type_at_node(ctx.c, flow.subject);
+            else
+                input = pflow_step_out_type(ctx.c, flow.steps[i - 1]);
+            if (!input) continue;
+            EffectParts parts{};
+            if (!effect_type(ctx.c, input, parts)) continue;
+            if (!parts.e || !(parts.e->flags() & Checker::TypeFlagsNever)) continue;
+            add_hit(ctx, st.callee,
+                    "The previous Effect does not fail, so this error-handling branch will never run. "
+                    "effect(catchUnfailableEffect)",
+                    377009);
+        }
+    }
+}
+
+static bool fmif_direct_function_identity(Checker::Checker* c, Ast::Node* node) {
+    if (!node) return false;
+    auto sym = c->get_symbol_at_location(node);
+    sym = alias_target_of(c, sym);
+    if (!sym) return false;
+    bool in_function_module = false;
+    for (auto d : sym->declarations()) {
+        auto f = Ast::get_source_file_of_node(d);
+        if (is_effect_module_file(f, "Function")) {
+            in_function_module = true;
+            break;
+        }
+    }
+    if (!in_function_module) return false;
+    return is_effect_module_api(c, node, "Function", "identity");
+}
+static bool fmif_is_identity_callback(Checker::Checker* c, Ast::Node* callback) {
+    callback = skip_parens(callback);
+    if (!callback) return false;
+    if (fmif_direct_function_identity(c, callback)) return true;
+    LazyFn lazy{};
+    if (!parse_lazy_fn(callback, LZ_ATMOST1 | LZ_ATLEAST1, lazy)) return false;
+    if (lazy.node && lazy.node->type()) return false;
+    if (len(lazy.params) != 1) return false;
+    auto parameter = lazy.params[0];
+    if (!parameter || parameter->kind != Ast::KindParameter) return false;
+    auto pd = parameter->as_parameter_declaration();
+    if (!pd->name() || pd->name()->kind != Ast::KindIdentifier || pd->dot_dot_dot_token || pd->initializer)
+        return false;
+    if (pd->type || pd->question_token) return false;
+    auto returned = skip_parens(lazy.expr);
+    if (!returned || returned->kind != Ast::KindIdentifier) return false;
+    auto symbol = c->get_symbol_at_location(pd->name());
+    return symbol && c->get_symbol_at_location(returned) == symbol;
+}
+static void rule_flatMapIdentityToFlatten(RuleContext& ctx) {
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (int i = 0; i < len(flow.steps); ++i) {
+            auto& st = flow.steps[i];
+            if (len(st.args) != 1) continue;
+            if (pflow_step_has_type_arguments(st)) continue;
+            if (st.callee && (st.callee->flags & Ast::NodeFlagsOptionalChain)) continue;
+            if (!is_effect_api2(ctx.c, st.callee, "flatMap")) continue;
+            if (!fmif_is_identity_callback(ctx.c, st.args[0])) continue;
+            Checker::Type* input = nullptr;
+            if (i == 0)
+                input = flow.subject_type ? flow.subject_type : type_at_node(ctx.c, flow.subject);
+            else
+                input = pflow_step_out_type(ctx.c, flow.steps[i - 1]);
+            if (!input) continue;
+            EffectParts outer{};
+            if (!effect_type(ctx.c, input, outer)) continue;
+            if (!outer.a || (outer.a->flags() & (Checker::TypeFlagsAny | Checker::TypeFlagsNever))) continue;
+            EffectParts inner{};
+            if (!effect_type(ctx.c, outer.a, inner)) continue;
+            add_hit(ctx, st.callee,
+                    "`Effect.flatten` expresses this unwrapping more directly than `Effect.flatMap` with an identity "
+                    "callback. effect(flatMapIdentityToFlatten)",
+                    377151);
+        }
+    }
+}
+
+
 
 
 
