@@ -16048,6 +16048,13 @@ static bool stability_export_internal(Checker::Checker* c, Ast::Symbol* module, 
                 goto done;
             }
         }
+        if (found) {
+            auto* exported = member_in_module_exports(c, module, symbol->name());
+            if (exported && native_same_reference(c, exported, symbol)) {
+                result = true;
+                goto done;
+            }
+        }
         for (auto stmt : export_statements) {
             if (!stmt || stmt->kind != Ast::KindExportDeclaration) continue;
             auto ed = stmt->as_export_declaration();
@@ -16074,8 +16081,22 @@ done:
 static void st_walk_surface(Checker::Checker* c, Ast::Node* n, int ceiling, Slice<StabilityDep>& out,
                             Collections::Set<Ast::Symbol*>& visited, Ast::Symbol* root, int depth);
 static void st_consider_symbol(Checker::Checker* c, Ast::Symbol* raw, int ceiling, Slice<StabilityDep>& out,
+                               Collections::Set<Ast::Symbol*>& visited, Ast::Symbol* root, int depth);
+static void st_walk_module_exports(Checker::Checker* c, Ast::Symbol* module, int ceiling, Slice<StabilityDep>& out,
+                                   Collections::Set<Ast::Symbol*>& visited, Ast::Symbol* root, int depth) {
+    auto* exports = c->get_exports_of_module(module);
+    if (!exports) return;
+    for (auto [mname, member] : Ast::SymbolMap::all(exports)) {
+        (void)mname;
+        if (!member) continue;
+        Slice<StModuleSym> visiting{};
+        if (stability_export_internal(c, module, member, visiting)) continue;
+        st_consider_symbol(c, member, ceiling, out, visited, root, depth + 1);
+    }
+}
+static void st_consider_symbol(Checker::Checker* c, Ast::Symbol* raw, int ceiling, Slice<StabilityDep>& out,
                                Collections::Set<Ast::Symbol*>& visited, Ast::Symbol* root, int depth) {
-    if (!raw || depth > 10) return;
+    if (!raw || depth > 96) return;
     auto sym = stability_resolve_alias(c, raw);
     if (!sym) sym = raw;
     if (same_symbol(c, sym, root)) return;
@@ -16096,6 +16117,10 @@ static void st_consider_symbol(Checker::Checker* c, Ast::Symbol* raw, int ceilin
     if (info.tag.n) return;
     if (visited.has(sym)) return;
     visited.add(sym);
+    if (sym->flags() & Ast::SymbolFlagsModule) {
+        st_walk_module_exports(c, sym, ceiling, out, visited, root, depth);
+        return;
+    }
     for (auto d : sym->declarations()) {
         if (!d || d->kind == Ast::KindSourceFile) continue;
         st_walk_surface(c, d, ceiling, out, visited, root, depth + 1);
@@ -16247,7 +16272,7 @@ static Str st_boundary_name(Ast::Node* n) {
 }
 static void st_walk_surface(Checker::Checker* c, Ast::Node* n, int ceiling, Slice<StabilityDep>& out,
                             Collections::Set<Ast::Symbol*>& visited, Ast::Symbol* root, int depth) {
-    if (!n || depth > 40) return;
+    if (!n || depth > 128) return;
     if (st_is_internal_member_kind(n->kind)) {
         auto sf0 = Ast::get_source_file_of_node(n);
         if (declaration_internal_tag(sf0, n)) return;
@@ -16364,6 +16389,21 @@ static int api_stability_ceiling(Checker::Checker* c, Ast::SourceFile* sf, Ast::
     }
     return ceiling;
 }
+static Ast::Node* st_reexport_location(Checker::Checker* c, Ast::SourceFile* sf, Ast::Symbol* export_symbol) {
+    Ast::Node* fallback = nullptr;
+    if (!sf || !sf->statements || !export_symbol) return nullptr;
+    for (auto stmt : sf->statements->nodes) {
+        if (!stmt || stmt->kind != Ast::KindExportDeclaration) continue;
+        auto ed = stmt->as_export_declaration();
+        if (!ed->module_specifier || ed->export_clause) continue;
+        if (!fallback) fallback = stmt;
+        auto* module = st_module_of_specifier(c, stmt, ed->module_specifier);
+        if (!module) continue;
+        auto* exported = member_in_module_exports(c, module, export_symbol->name());
+        if (exported && native_same_reference(c, exported, export_symbol)) return stmt;
+    }
+    return fallback;
+}
 static void rule_apiStabilityLeak(RuleContext& ctx) {
     auto module_symbol = ctx.c->get_symbol_of_declaration(ctx.sf->as_node());
     if (!module_symbol) return;
@@ -16395,22 +16435,15 @@ static void rule_apiStabilityLeak(RuleContext& ctx) {
             if (!d || Ast::get_source_file_of_node(d) != ctx.sf) continue;
             auto nm = Ast::get_name_of_declaration(d);
             location = nm ? (Ast::Node*)nm : (Ast::Node*)d;
-            if (d->kind != Ast::KindExportSpecifier) break;
+            break;
         }
+        if (!location) location = st_reexport_location(ctx.c, ctx.sf, export_symbol);
         if (!location) continue;
         Slice<StabilityDep> deps{};
         Collections::Set<Ast::Symbol*> visited{};
         visited.add(target);
         if (target->flags() & Ast::SymbolFlagsModule) {
-            auto* texports = ctx.c->get_exports_of_module(target);
-            if (texports) {
-                for (auto [mname, member] : Ast::SymbolMap::all(texports)) {
-                    if (!member) continue;
-                    Slice<StModuleSym> visiting{};
-                    if (stability_export_internal(ctx.c, target, member, visiting)) continue;
-                    st_consider_symbol(ctx.c, member, ceiling, deps, visited, target, 0);
-                }
-            }
+            st_walk_module_exports(ctx.c, target, ceiling, deps, visited, target, 0);
         } else {
             for (auto d : target->declarations()) {
                 if (!d || d->kind == Ast::KindSourceFile) continue;
