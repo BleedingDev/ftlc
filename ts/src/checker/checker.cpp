@@ -44,6 +44,9 @@ Checker* new_checker(Compiler::Program* program) {
     c->compare_symbol_chains = own([=](Slice<Ast::Symbol*> a0, Slice<Ast::Symbol*> a1) mutable -> int {
         return c->compare_symbol_chains_worker(a0, a1);
     });
+#ifdef FTL_EFFECT_NATIVE
+    c->on_relation_error = own([](Type* a0, Type* a1, Ast::Node* a2) { EffectNative::record_relation_error(a0, a1, a2); });
+#endif
     c->language_version = c->compiler_options->get_emit_script_target();
     c->module_kind = c->compiler_options->get_emit_module_kind();
     c->module_resolution_kind = c->compiler_options->get_module_resolution_kind();

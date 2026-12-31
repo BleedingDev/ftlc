@@ -1,3 +1,8 @@
+#ifdef FTL_EFFECT_NATIVE
+namespace EffectNative {
+void record_relation_error(Checker::Type* source, Checker::Type* target, Ast::Node* error_node);
+}
+#endif
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 // Based on Microsoft TypeScript, Copyright (c) Microsoft Corporation, licensed under Apache-2.0.
@@ -12,6 +17,7 @@ struct Checker {
     P<SharedFile> sharing{};
     Func<int(Ast::Symbol*, Ast::Symbol*)> compare_symbols{};
     Func<int(Slice<Ast::Symbol*>, Slice<Ast::Symbol*>)> compare_symbol_chains{};
+    Func<void(Type*, Type*, Ast::Node*)> on_relation_error{};
     u32 type_count{};
     u32 symbol_count{};
     u32 signature_count{};

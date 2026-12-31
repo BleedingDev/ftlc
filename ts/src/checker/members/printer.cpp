@@ -60,6 +60,15 @@ Str signature_to_string(Signature* signature) {
         [&](NodeBuilderImpl* b) { return b->signature_to_signature_declaration_helper(signature, kind, nullptr); });
 }
 
+Str signature_to_arrow_string(Signature* signature, Ast::Node* enclosing_declaration) {
+    return print(
+        enclosing_declaration, Nodebuilder::FlagsWriteTypeParametersInQualifiedName, Nodebuilder::InternalFlagsNone,
+        true,
+        [&](NodeBuilderImpl* b) {
+            return b->signature_to_signature_declaration_helper(signature, Ast::KindFunctionType, nullptr);
+        });
+}
+
 Str type_predicate_to_string(TypePredicate* type_predicate) {
     auto flags =
         Nodebuilder::FlagsUseAliasDefinedOutsideCurrentScope | Nodebuilder::FlagsWriteTypeParametersInQualifiedName;
