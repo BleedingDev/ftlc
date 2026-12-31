@@ -1789,23 +1789,6 @@ static void rule_effectFnIife(RuleContext& ctx) {
         add_hit(ctx, node, msg, 377011);
     }
 }
-static void rule_preferSucceedSomeOrNone(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        auto call = node->as_call_expression();
-        if (!is_effect_api(ctx.c, call->expression, "succeed")) continue;
-        if (len(node->arguments()) != 1) continue;
-        auto arg = skip_parens(node->arguments()[0]);
-        if (!arg || arg->kind != Ast::KindCallExpression) continue;
-        auto inner = arg->as_call_expression();
-        bool none = is_effect_api(ctx.c, inner->expression, "none");
-        bool some = is_effect_api(ctx.c, inner->expression, "some");
-        if (!none && !some) continue;
-        Str repl = none ? "succeedNone" : "succeedSome";
-        add_hit(ctx, node, "`Effect." + repl + "` expresses this Option success value directly. effect(preferSucceedSomeOrNone)",
-                377117);
-    }
-}
 static bool is_option_some_callback(Checker::Checker* c, Ast::Node* node) {
     if (!node) return false;
     node = skip_parens(node);
@@ -3485,6 +3468,59 @@ static bool has_explicit_promise_success_type_args(Checker::Checker* c, Ast::Nod
         if (pipe_rooted || i == last) return true;
     }
     return false;
+}
+
+static bool is_option_none_call_node(Checker::Checker* c, Ast::Node* node) {
+    node = skip_parens(node);
+    if (!node || node->kind != Ast::KindCallExpression) return false;
+    auto call = node->as_call_expression();
+    if (call->arguments && len(call->arguments->nodes) != 0) return false;
+    if (call->type_arguments && len(call->type_arguments->nodes) != 0) return false;
+    return is_option_api(c, call->expression, "none");
+}
+static bool is_option_some_call_node(Checker::Checker* c, Ast::Node* node) {
+    node = skip_parens(node);
+    if (!node || node->kind != Ast::KindCallExpression) return false;
+    auto call = node->as_call_expression();
+    if (!call->arguments || len(call->arguments->nodes) != 1) return false;
+    if (call->arguments->nodes[0]->kind == Ast::KindSpreadElement) return false;
+    return is_option_api(c, call->expression, "some");
+}
+static void prefer_succeed_report(RuleContext& ctx, Ast::Node* callee, const char* replacement) {
+    add_hit(ctx, callee,
+            Str("`Effect.") + sstr(replacement) +
+                "` expresses this Option success value directly. effect(preferSucceedSomeOrNone)",
+            377117);
+}
+static void rule_preferSucceedSomeOrNone(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        auto call = node->as_call_expression();
+        // Direct nested call: Effect.succeed(Option.none()) / Effect.succeed(Option.some(v)).
+        if (is_effect_api2(ctx.c, call->expression, "succeed") &&
+            !(call->type_arguments && len(call->type_arguments->nodes) > 0) && call->arguments &&
+            len(call->arguments->nodes) == 1) {
+            auto arg = call->arguments->nodes[0];
+            if (is_option_none_call_node(ctx.c, arg)) prefer_succeed_report(ctx, call->expression, "succeedNone");
+            else if (is_option_some_call_node(ctx.c, arg)) prefer_succeed_report(ctx, call->expression, "succeedSome");
+        }
+        // Pipe flows: Option.none().pipe(Effect.succeed), pipe(1, Option.some, Effect.succeed), ...
+        Ast::Node* subject = nullptr;
+        auto steps = flows_at(ctx.c, node, subject);
+        for (int k = 0; k < len(steps); ++k) {
+            auto& st = steps[k];
+            if (len(st.args) != 0 || step_has_explicit_type_args(st)) continue;
+            if (!is_effect_api2(ctx.c, st.callee, "succeed")) continue;
+            if (k == 0) {
+                if (is_option_none_call_node(ctx.c, subject)) prefer_succeed_report(ctx, st.callee, "succeedNone");
+                else if (is_option_some_call_node(ctx.c, subject)) prefer_succeed_report(ctx, st.callee, "succeedSome");
+            } else {
+                auto& prev = steps[k - 1];
+                if (len(prev.args) == 0 && is_option_api(ctx.c, prev.callee, "some"))
+                    prefer_succeed_report(ctx, st.callee, "succeedSome");
+            }
+        }
+    }
 }
 
 
