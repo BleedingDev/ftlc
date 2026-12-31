@@ -227,6 +227,35 @@ compare --noEmit -p keyopts.json
 grep -q 'warning TS377049:' got
 grep -q 'warning TS377050:' got
 grep -q '\`Keyed\`' got
+# Style and catch-handler rules over shared Effect, Stream and pipe helpers.
+cat > rules2.json <<'JSON'
+{"compilerOptions":{"module":"preserve","strict":true,"skipLibCheck":true,"types":[],
+"plugins":[{"name":"@effect/language-service","diagnostics":true,
+"diagnosticSeverity":{"effectDoNotation":"warning","globalErrorInEffectCatch":"warning","globalErrorInEffectFailure":"warning","multipleCatchTag":"warning","timeoutCatchTagToTimeoutOrElse":"warning"}}]},
+"files":["rules2.ts"]}
+JSON
+cat > rules2.ts <<'TS'
+// @effect-diagnostics effectDoNotation:warning
+// @effect-diagnostics globalErrorInEffectCatch:warning
+// @effect-diagnostics globalErrorInEffectFailure:warning
+// @effect-diagnostics timeoutCatchTagToTimeoutOrElse:warning
+import { Data, Effect, Stream, pipe } from "effect";
+class MyError extends Data.TaggedError("MyError")<{ cause: unknown }> {}
+export const ok = Effect.tryPromise({ try: () => fetch("x"), catch: (e) => new MyError({ cause: e }) });
+export const bad = Effect.tryPromise({ try: () => fetch("x"), catch: () => new Error("x") });
+const alias = Effect;
+export const doNotation = alias.Do;
+declare const task: Effect.Effect<string>;
+export const timeout = task.pipe(Effect.timeout(1), Effect.catchTag("TimeoutError", () => Effect.succeedNone));
+declare const stream: Stream.Stream<string, MyError>;
+export const catchChain = pipe(stream, Stream.catchTag("MyError", () => Stream.succeed("x")), Stream.catchTag("Other", () => Stream.succeed("y")));
+TS
+compare --noEmit -p rules2.json
+grep -q 'TS377022:' got
+grep -q 'TS377023:' got
+grep -q 'TS377085:' got
+grep -q 'TS377092:' got
+grep -q 'TS377127:' got
 # React hook names end a pipeable run only when the program references React.
 mkdir -p node_modules/react
 echo '{"name":"react","version":"19.0.0","types":"index.d.ts"}' > node_modules/react/package.json
