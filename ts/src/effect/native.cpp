@@ -2286,6 +2286,51 @@ static Str stability_module_name(Str file) {
     if (!after.n) return pkg;
     return pkg + Str("/") + after;
 }
+static Ast::Node* enclosing_variable_statement_of(Ast::Node* decl) {
+    if (!decl || decl->kind != Ast::KindVariableDeclaration) return nullptr;
+    auto list = decl->parent;
+    if (!list || list->kind != Ast::KindVariableDeclarationList) return nullptr;
+    auto stmt = list->parent;
+    if (!stmt || stmt->kind != Ast::KindVariableStatement) return nullptr;
+    return stmt;
+}
+static bool jsdoc_stability_value(Ast::Node* node, Str& out) {
+    if (!node) return false;
+    for (auto doc : node->jsdoc(nullptr)) {
+        if (!doc || doc->kind != Ast::KindJSDoc) continue;
+        auto tags = doc->as_jsdoc()->tags;
+        if (!tags) continue;
+        for (auto tag : tags->nodes) {
+            if (!tag || tag->kind != Ast::KindJSDocUnknownTag) continue;
+            auto ut = tag->as_jsdoc_unknown_tag();
+            auto tn = ut->tag_name;
+            if (!tn || tn->text() != "stability") continue;
+            if (!ut->comment || len(ut->comment->nodes) == 0) continue;
+            auto first = ut->comment->nodes[0];
+            if (!first || first->kind != Ast::KindJSDocText) continue;
+            Str v = Strings::trim_space(Strings::join(first->as_jsdoc_text()->text_, ""));
+            if (v == "stable" || v == "unstable" || v == "experimental") {
+                out = v;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+static bool jsdoc_has_tag(Ast::Node* node, const char* name) {
+    if (!node) return false;
+    for (auto doc : node->jsdoc(nullptr)) {
+        if (!doc || doc->kind != Ast::KindJSDoc) continue;
+        auto tags = doc->as_jsdoc()->tags;
+        if (!tags) continue;
+        for (auto tag : tags->nodes) {
+            if (!tag || tag->kind != Ast::KindJSDocUnknownTag) continue;
+            auto tn = tag->as_jsdoc_unknown_tag()->tag_name;
+            if (tn && tn->text() == Str(name, int(strlen(name)))) return true;
+        }
+    }
+    return false;
+}
 static Str declaration_stability_tag(Ast::SourceFile* sf, Ast::Node* decl) {
     if (!sf || !decl) return {};
     switch (decl->kind) {
@@ -2298,32 +2343,14 @@ static Str declaration_stability_tag(Ast::SourceFile* sf, Ast::Node* decl) {
             return {};
         default: break;
     }
-    int start = error_start(sf, decl);
-    Str before = sf->text().to(start);
-    int at = Strings::last_index(before, "/**");
-    if (at < 0) return {};
-    Str region = before.from(at);
-    int close = Strings::index(region, "*/");
-    if (close < 0) return {};
-    if (close + 2 < region.n) {
-        Str between = Strings::trim_space(region.from(close + 2));
-        if (between.n) return {};
-    }
-    if (Strings::contains(region, "@stability unstable")) return "unstable";
-    if (Strings::contains(region, "@stability experimental")) return "experimental";
-    if (Strings::contains(region, "@stability stable")) return "stable";
+    Str v{};
+    if (jsdoc_stability_value(decl, v)) return v;
+    if (auto stmt = enclosing_variable_statement_of(decl))
+        if (jsdoc_stability_value(stmt, v)) return v;
     return {};
 }
 static Str declaration_stability_tag_full(Ast::SourceFile* sf, Ast::Node* decl) {
-    auto tag = declaration_stability_tag(sf, decl);
-    if (tag.n) return tag;
-    if (decl && decl->kind == Ast::KindVariableDeclaration && decl->parent &&
-        decl->parent->kind == Ast::KindVariableDeclarationList && decl->parent->parent &&
-        decl->parent->parent->kind == Ast::KindVariableStatement) {
-        auto f2 = Ast::get_source_file_of_node(decl->parent->parent);
-        return declaration_stability_tag(f2 ? f2 : sf, decl->parent->parent);
-    }
-    return {};
+    return declaration_stability_tag(sf, decl);
 }
 struct StabilityInfo {
     Str tag{};
@@ -2476,6 +2503,231 @@ static bool stability_report_stability(RuleContext& ctx, Ast::Node* range_node, 
     add_hit(ctx, range_node, msg, mode == 1 ? 377135 : 377136);
     return true;
 }
+static Ast::Node* st_containing_call(Ast::Node* node) {
+    auto current = node;
+    while (current && current->parent) {
+        auto parent = current->parent;
+        bool call_like =
+            parent->kind == Ast::KindCallExpression || parent->kind == Ast::KindNewExpression ||
+            parent->kind == Ast::KindTaggedTemplateExpression || parent->kind == Ast::KindDecorator ||
+            Ast::is_jsx_opening_like_element(parent) || Ast::is_binary_expression(parent);
+        if (!call_like) {
+            current = parent;
+            continue;
+        }
+        if ((parent->kind == Ast::KindCallExpression || parent->kind == Ast::KindNewExpression) &&
+            current != parent->expression())
+            return parent;
+        if (parent->kind == Ast::KindTaggedTemplateExpression &&
+            current != parent->as_tagged_template_expression()->tag)
+            return parent;
+        return nullptr;
+    }
+    return nullptr;
+}
+static bool st_containing_call_argument(Checker::Checker* c, Ast::Node* node, Ast::Node*& call_out,
+                                        Slice<Ast::Node*>& args_out, int& index_out) {
+    auto call = st_containing_call(node);
+    if (!call) return false;
+    auto arguments = c->get_effective_call_arguments(call);
+    auto argument = Ast::find_ancestor(node, [&](Ast::Node* n) {
+        return n == call || Slices::contains(arguments, n);
+    });
+    if (!argument) return false;
+    int index = -1;
+    for (int i = 0; i < len(arguments); ++i)
+        if (arguments[i] == argument) {
+            index = i;
+            break;
+        }
+    if (index < 0) return false;
+    for (int i = 0; i <= index; ++i)
+        if (Ast::is_spread_element(arguments[i])) return false;
+    call_out = call;
+    args_out = arguments;
+    index_out = index;
+    return true;
+}
+struct StInferenceReplayLevel {
+    Ast::Node* call{};
+    Checker::Signature* target{};
+    Slice<Ast::Node*> arguments{};
+    int index{};
+    Checker::Type* this_type{};
+    Slice<Checker::Type*> argument_types{};
+    Checker::Type* fixed{};
+};
+static void st_inference_replay_levels(Checker::Checker* c, Ast::Node* node, Slice<StInferenceReplayLevel>& out) {
+    auto current = node;
+    for (;;) {
+        Ast::Node* call{};
+        Slice<Ast::Node*> arguments{};
+        int index = -1;
+        if (!st_containing_call_argument(c, current, call, arguments, index)) return;
+        auto sig = c->get_resolved_signature(call, nullptr, Checker::CheckModeNormal);
+        if (!sig) return;
+        auto target = sig->target;
+        if (!target) return;
+        auto type_parameters = target->type_parameters();
+        if (len(type_parameters) == 0) return;
+        if (len(call->type_arguments()) != 0) {
+            StInferenceReplayLevel lvl;
+            lvl.arguments = arguments;
+            lvl.index = index;
+            lvl.fixed = c->get_type_at_position(sig, index);
+            out.push(lvl);
+            return;
+        }
+        Checker::Type* this_type{};
+        if (c->get_this_type_of_signature(target)) {
+            auto this_argument = c->get_this_argument_of_call(call);
+            this_type = c->get_this_argument_type(this_argument);
+        }
+        auto argument_types = make_slice<Checker::Type*>(len(arguments));
+        for (int i = 0; i < len(arguments); ++i) {
+            auto other = arguments[i];
+            if (i != index && other && other->kind != Ast::KindOmittedExpression)
+                argument_types[i] = c->check_expression_cached(other);
+        }
+        StInferenceReplayLevel lvl;
+        lvl.call = call;
+        lvl.target = target;
+        lvl.arguments = arguments;
+        lvl.index = index;
+        lvl.this_type = this_type;
+        lvl.argument_types = argument_types;
+        out.push(lvl);
+        current = call;
+    }
+}
+static Checker::Type* st_argument_type_without_own_inferences(Checker::Checker* c, StInferenceReplayLevel& level) {
+    if (level.fixed) return level.fixed;
+    auto target = level.target;
+    auto call = level.call;
+    if (!target || !call) return nullptr;
+    auto type_parameters = target->type_parameters();
+    auto context = c->new_inference_context(type_parameters, target, Checker::InferenceFlagsNone, nullptr);
+    auto inferences = context->inferences;
+    bool skip_binding_patterns = true;
+    for (auto tp : type_parameters)
+        if (!c->get_default_from_type_parameter(tp)) {
+            skip_binding_patterns = false;
+            break;
+        }
+    auto context_flags =
+        skip_binding_patterns ? Checker::ContextFlagsSkipBindingPatterns : Checker::ContextFlagsNone;
+    if (auto contextual_type = c->get_contextual_type(call, context_flags)) {
+        bool from_binding_pattern = false;
+        if (!skip_binding_patterns)
+            from_binding_pattern =
+                c->get_contextual_type(call, Checker::ContextFlagsSkipBindingPatterns) != contextual_type;
+        if (!from_binding_pattern) {
+            auto source = contextual_type;
+            if (auto contextual_signature = c->get_single_call_signature(contextual_type);
+                contextual_signature && len(contextual_signature->type_parameters()) != 0) {
+                auto instantiation = c->get_signature_instantiation_without_filling_in_type_arguments(
+                    contextual_signature, contextual_signature->type_parameters());
+                source = c->get_or_create_type_from_signature(instantiation);
+            }
+            auto return_type = c->get_return_type_of_signature(target);
+            c->infer_types(inferences, source, return_type, Checker::InferencePriorityReturnType, false);
+        }
+    }
+    if (level.this_type) {
+        auto target_this_type = c->get_this_type_of_signature(target);
+        c->infer_types(inferences, level.this_type, target_this_type, Checker::InferencePriorityNone, false);
+    }
+    for (int i = 0; i < len(level.argument_types); ++i) {
+        auto argument_type = level.argument_types[i];
+        if (!argument_type) continue;
+        auto parameter_type = c->get_type_at_position(target, i);
+        c->infer_types(inferences, argument_type, parameter_type, Checker::InferencePriorityNone, false);
+    }
+    auto parameter_type = c->get_type_at_position(target, level.index);
+    auto mapper = c->get_mapper_from_context(context);
+    return c->instantiate_type(parameter_type, mapper);
+}
+static Checker::Type* st_object_literal_constraint_contextual_type(Checker::Checker* c, Ast::Node* object_literal) {
+    Slice<StInferenceReplayLevel> levels{};
+    st_inference_replay_levels(c, object_literal, levels);
+    if (len(levels) == 0) return nullptr;
+    int pushed = 0;
+    bool failed = false;
+    for (int i = len(levels) - 1; i >= 0; --i) {
+        auto argument_type = st_argument_type_without_own_inferences(c, levels[i]);
+        if (!argument_type) {
+            failed = true;
+            break;
+        }
+        c->push_contextual_type(levels[i].arguments[levels[i].index], argument_type, false);
+        ++pushed;
+    }
+    Checker::Type* result = nullptr;
+    if (!failed) result = c->get_contextual_type(object_literal, Checker::ContextFlagsNone);
+    for (int i = 0; i < pushed; ++i) c->pop_contextual_type();
+    return result;
+}
+static Checker::Type* st_object_literal_bare_constraint_contextual_type(Checker::Checker* c, Ast::Node* object_literal) {
+    Ast::Node* call{};
+    Slice<Ast::Node*> arguments{};
+    int index = -1;
+    if (!st_containing_call_argument(c, object_literal, call, arguments, index)) return nullptr;
+    auto sig = c->get_resolved_signature(call, nullptr, Checker::CheckModeNormal);
+    if (!sig) return nullptr;
+    auto target = sig->target;
+    if (!target) return nullptr;
+    auto type_parameters = target->type_parameters();
+    if (len(type_parameters) == 0) return nullptr;
+    Slice<Checker::Type*> type_arguments{};
+    if (sig->mapper) {
+        auto type_params = sig->target ? sig->target->type_parameters() : sig->type_parameters();
+        if (len(type_params) != 0) {
+            type_arguments = make_slice<Checker::Type*>(len(type_params));
+            for (int i = 0; i < len(type_params); ++i) type_arguments[i] = sig->mapper->map(type_params[i]);
+        }
+    }
+    if (len(type_arguments) != len(type_parameters)) return nullptr;
+    auto inferred = new_type_mapper(type_parameters, type_arguments);
+    auto constrained = make_slice<Checker::Type*>(len(type_parameters));
+    bool has_constraint = false;
+    for (int i = 0; i < len(type_parameters); ++i) {
+        auto tp = type_parameters[i];
+        if (auto constraint = c->get_constraint_of_type_parameter(tp)) {
+            constrained[i] = c->instantiate_type(constraint, inferred);
+            has_constraint = true;
+        } else {
+            constrained[i] = c->unknown_type;
+        }
+    }
+    if (!has_constraint) return nullptr;
+    auto parameter_type = c->get_type_at_position(target, index);
+    auto argument_type = c->instantiate_type(parameter_type, new_type_mapper(type_parameters, constrained));
+    c->push_contextual_type(arguments[index], argument_type, false);
+    auto result = c->get_contextual_type(object_literal, Checker::ContextFlagsNone);
+    c->pop_contextual_type();
+    return result;
+}
+static void st_collect_contextual_props(Checker::Checker* c, Ast::Node* parent, Str pname, Checker::Type* ctype,
+                                        Slice<Ast::Symbol*>& props) {
+    props = {};
+    auto add_prop = [&](Ast::Symbol* prop) {
+        if (!prop) return;
+        for (auto q : props)
+            if (same_symbol(c, prop, q)) return;
+        props.push(prop);
+    };
+    if (ctype->flags_ & Checker::TypeFlagsUnion) {
+        if (auto* discriminated = c->discriminate_contextual_type_by_object_members(parent, ctype))
+            ctype = discriminated;
+    }
+    if (ctype->flags_ & Checker::TypeFlagsUnion) {
+        Slice<Checker::Type*> members = ctype->as_union_type()->types_;
+        for (auto t : members)
+            if (t) add_prop(c->get_property_of_type(t, pname));
+    } else {
+        add_prop(c->get_property_of_type(ctype, pname));
+    }
+}
 static void stability_check_contextual_object_member(RuleContext& ctx, Ast::Node* node, int mode) {
     if (!Ast::is_object_literal_element(node)) return;
     auto parent = node->parent;
@@ -2487,22 +2739,31 @@ static void stability_check_contextual_object_member(RuleContext& ctx, Ast::Node
     auto* ctype = ctx.c->get_contextual_type(parent, Checker::ContextFlagsNone);
     if (!ctype) return;
     Slice<Ast::Symbol*> props{};
-    auto add_prop = [&](Ast::Symbol* prop) {
-        if (!prop) return;
-        for (auto q : props)
-            if (same_symbol(ctx.c, prop, q)) return;
-        props.push(prop);
-    };
-    if (ctype->flags_ & Checker::TypeFlagsUnion) {
-        if (auto* discriminated = ctx.c->discriminate_contextual_type_by_object_members(parent, ctype))
-            ctype = discriminated;
-    }
-    if (ctype->flags_ & Checker::TypeFlagsUnion) {
-        Slice<Checker::Type*> members = ctype->as_union_type()->types_;
-        for (auto t : members)
-            if (t) add_prop(ctx.c->get_property_of_type(t, pname));
-    } else {
-        add_prop(ctx.c->get_property_of_type(ctype, pname));
+    st_collect_contextual_props(ctx.c, parent, pname, ctype, props);
+    bool has_own = false;
+    for (auto prop : props)
+        if (prop->value_declaration() == node) {
+            has_own = true;
+            break;
+        }
+    if (has_own) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            Checker::Type* ct = attempt == 0 ? st_object_literal_constraint_contextual_type(ctx.c, parent)
+                                             : st_object_literal_bare_constraint_contextual_type(ctx.c, parent);
+            if (!ct) continue;
+            Slice<Ast::Symbol*> candidate{};
+            st_collect_contextual_props(ctx.c, parent, pname, ct, candidate);
+            bool any_other = false;
+            for (auto prop : candidate)
+                if (prop->value_declaration() != node) {
+                    any_other = true;
+                    break;
+                }
+            if (any_other) {
+                props = candidate;
+                break;
+            }
+        }
     }
     for (auto prop : props) {
         if (prop->value_declaration() == node) continue;
@@ -6362,7 +6623,7 @@ static void rule_noStaticLayerOnService(RuleContext& ctx) {
             if (!static_layer_is_layer_member(ctx.c, member)) continue;
             auto mname = member->name();
             if (!mname) continue;
-            Str mn = mname->text();
+            Str mn = Scanner::get_text_of_node(mname);
             Strings::Builder b;
             b.write_string(sstr("This layer is a static member of the service class '"));
             b.write_string(class_name);
@@ -9365,30 +9626,11 @@ static int stability_level_of_tag(Str tag) {
 }
 static const char* stability_level_name(int level) { return level >= 2 ? "experimental" : "unstable"; }
 static bool declaration_internal_tag(Ast::SourceFile* sf, Ast::Node* decl) {
-    if (!sf || !decl) return false;
-    switch (decl->kind) {
-        case Ast::KindSourceFile:
-        case Ast::KindExportSpecifier:
-        case Ast::KindImportSpecifier:
-        case Ast::KindNamespaceExport:
-        case Ast::KindNamespaceImport:
-        case Ast::KindImportClause:
-        case Ast::KindNamedImports:
-        case Ast::KindNamedExports: return false;
-        default: break;
-    }
-    int start = error_start(sf, decl);
-    Str before = sf->text().to(start);
-    int at = Strings::last_index(before, "/**");
-    if (at < 0) return false;
-    Str region = before.from(at);
-    int close = Strings::index(region, "*/");
-    if (close < 0) return false;
-    if (close + 2 < region.n) {
-        Str between = Strings::trim_space(region.from(close + 2));
-        if (between.n) return false;
-    }
-    return Strings::contains(region, "@internal");
+    if (!decl) return false;
+    if (jsdoc_has_tag(decl, "internal")) return true;
+    if (auto stmt = enclosing_variable_statement_of(decl))
+        if (jsdoc_has_tag(stmt, "internal")) return true;
+    return false;
 }
 static bool stability_symbol_internal(Ast::Symbol* sym) {
     if (!sym) return false;
@@ -9400,28 +9642,200 @@ static bool stability_symbol_internal(Ast::Symbol* sym) {
         any = true;
         if (!declaration_internal_tag(f, d)) return false;
     }
-    // Variables keep their JSDoc on the enclosing statement.
-    auto vd = sym->value_declaration();
-    if (!any && vd) {
-        auto vs = vd->parent && vd->parent->parent ? vd->parent->parent : nullptr;
-        if (vs && vs->kind == Ast::KindVariableStatement) {
-            auto f = Ast::get_source_file_of_node(vs);
+    if (!any) {
+        auto vd = sym->value_declaration();
+        if (vd) {
+            auto f = Ast::get_source_file_of_node(vd);
             any = true;
-            if (!declaration_internal_tag(f, vs)) return false;
+            if (!declaration_internal_tag(f, vd)) return false;
         }
     }
     return any;
+}
+static Ast::Symbol* st_module_of_specifier(Checker::Checker* c, Ast::Node* from_node, Ast::Node* specifier) {
+    if (!c || !c->program || !from_node || !specifier) return nullptr;
+    auto sf = Ast::get_source_file_of_node(from_node);
+    if (!sf) return nullptr;
+    auto* resolved = c->program->get_resolved_module_from_module_specifier(sf, specifier);
+    if (!resolved) return nullptr;
+    auto* msf = c->program->get_source_file_for_resolved_module(resolved);
+    if (!msf) return nullptr;
+    return c->get_symbol_of_declaration(msf->as_node());
+}
+static Ast::Node* st_forwarding_statement(Ast::Node* decl) {
+    auto parent = decl ? decl->parent : nullptr;
+    if (!parent) return nullptr;
+    if (parent->kind == Ast::KindExportDeclaration) return parent;
+    auto gp = parent->parent;
+    if (gp && gp->kind == Ast::KindExportDeclaration) return gp;
+    return nullptr;
+}
+struct StModuleSym {
+    Ast::Symbol* module{};
+    Ast::Symbol* symbol{};
+};
+static bool st_visit_has(Slice<StModuleSym>& visiting, Ast::Symbol* module, Ast::Symbol* symbol) {
+    for (auto& v : visiting)
+        if (v.module == module && v.symbol == symbol) return true;
+    return false;
+}
+static bool stability_export_internal(Checker::Checker* c, Ast::Symbol* module, Ast::Symbol* symbol,
+                                      Slice<StModuleSym>& visiting);
+static bool st_aliased_target_internal(Checker::Checker* c, Ast::Symbol* module, Ast::Symbol* symbol,
+                                       Slice<StModuleSym>& visiting) {
+    if (!symbol || !(symbol->flags() & Ast::SymbolFlagsAlias)) return false;
+    if (!symbol_has_alias_declaration(symbol)) return false;
+    auto* target = c->get_immediate_aliased_symbol(symbol);
+    if (!target || target == symbol) return false;
+    return stability_export_internal(c, module, target, visiting);
+}
+static bool st_decl_path_internal(Checker::Checker* c, Ast::Symbol* module, Ast::Symbol* symbol, Ast::Node* decl,
+                                  Slice<StModuleSym>& visiting) {
+    auto sf = Ast::get_source_file_of_node(decl);
+    if (declaration_internal_tag(sf, decl)) return true;
+    auto stmt = st_forwarding_statement(decl);
+    if (stmt) {
+        auto ssf = Ast::get_source_file_of_node(stmt);
+        if (declaration_internal_tag(ssf, stmt)) return true;
+    }
+    switch (decl->kind) {
+        case Ast::KindExportSpecifier: {
+            Ast::Symbol* target_module = module;
+            if (stmt && stmt->kind == Ast::KindExportDeclaration) {
+                auto ed = stmt->as_export_declaration();
+                if (ed->module_specifier) {
+                    target_module = st_module_of_specifier(c, stmt, ed->module_specifier);
+                    if (!target_module) return false;
+                }
+            }
+            return st_aliased_target_internal(c, target_module, symbol, visiting);
+        }
+        case Ast::KindExportAssignment:
+            return st_aliased_target_internal(c, module, symbol, visiting);
+        case Ast::KindImportSpecifier:
+        case Ast::KindImportClause: {
+            Ast::Node* cur = decl;
+            Ast::Symbol* target_module = nullptr;
+            while (cur) {
+                if (cur->kind == Ast::KindImportDeclaration) {
+                    auto id = cur->as_import_declaration();
+                    if (id->module_specifier)
+                        target_module = st_module_of_specifier(c, cur, id->module_specifier);
+                    break;
+                }
+                if (cur->kind == Ast::KindSourceFile || cur->kind == Ast::KindModuleBlock) break;
+                cur = cur->parent;
+            }
+            if (!target_module) return false;
+            return st_aliased_target_internal(c, target_module, symbol, visiting);
+        }
+        case Ast::KindImportEqualsDeclaration: {
+            if (!(symbol->flags() & Ast::SymbolFlagsAlias) || !symbol_has_alias_declaration(symbol)) return false;
+            auto* target = c->get_immediate_aliased_symbol(symbol);
+            if (!target || target == symbol) return false;
+            bool any_module = false;
+            for (auto d : target->declarations()) {
+                auto f = Ast::get_source_file_of_node(d);
+                if (!f) continue;
+                auto msym = c->get_symbol_of_declaration(f->as_node());
+                if (!msym) continue;
+                any_module = true;
+                if (!stability_export_internal(c, msym, target, visiting)) return false;
+            }
+            return any_module;
+        }
+        default: return false;
+    }
+}
+static bool stability_export_internal(Checker::Checker* c, Ast::Symbol* module, Ast::Symbol* symbol,
+                                      Slice<StModuleSym>& visiting) {
+    if (!c || !module || !symbol) return false;
+    if (st_visit_has(visiting, module, symbol)) return true;
+    visiting.push(StModuleSym{module, symbol});
+    Slice<Ast::SourceFile*> files{};
+    Slice<Ast::Node*> export_statements{};
+    auto add_file = [&](Ast::SourceFile* f) {
+        if (!f) return;
+        for (auto x : files)
+            if (x == f) return;
+        files.push(f);
+    };
+    for (auto d : module->declarations()) {
+        if (!d) continue;
+        if (d->kind == Ast::KindSourceFile) {
+            add_file(d->as_source_file());
+            if (d->as_source_file()->statements)
+                for (auto st : d->as_source_file()->statements->nodes) export_statements.push(st);
+        } else if (d->kind == Ast::KindModuleDeclaration) {
+            add_file(Ast::get_source_file_of_node(d));
+            Ast::Node* block = d;
+            while (block && block->kind == Ast::KindModuleDeclaration) {
+                auto body = block->body();
+                if (!body) {
+                    block = nullptr;
+                    break;
+                }
+                if (body->kind == Ast::KindModuleBlock) {
+                    block = body;
+                    break;
+                }
+                block = body;
+            }
+            if (block && block->kind == Ast::KindModuleBlock)
+                for (auto st : block->as_module_block()->statements->nodes) export_statements.push(st);
+        }
+    }
+    bool result = false;
+    if (len(files) == 0) goto done;
+    {
+        bool found = false;
+        for (auto d : symbol->declarations()) {
+            auto f = Ast::get_source_file_of_node(d);
+            if (!f) continue;
+            bool in_files = false;
+            for (auto ff : files)
+                if (ff == f) {
+                    in_files = true;
+                    break;
+                }
+            if (!in_files) continue;
+            found = true;
+            if (!st_decl_path_internal(c, module, symbol, d, visiting)) {
+                result = false;
+                goto done;
+            }
+        }
+        for (auto stmt : export_statements) {
+            if (!stmt || stmt->kind != Ast::KindExportDeclaration) continue;
+            auto ed = stmt->as_export_declaration();
+            if (ed->export_clause) continue;
+            auto ms = ed->module_specifier;
+            if (!ms) continue;
+            auto* target_module = st_module_of_specifier(c, stmt, ms);
+            if (!target_module) continue;
+            auto* exported = member_in_module_exports(c, target_module, symbol->name());
+            if (!exported || !same_symbol(c, exported, symbol)) continue;
+            found = true;
+            if (jsdoc_has_tag(stmt, "internal")) continue;
+            if (!stability_export_internal(c, target_module, exported, visiting)) {
+                result = false;
+                goto done;
+            }
+        }
+        result = found;
+    }
+done:
+    visiting.pop();
+    return result;
 }
 static void st_walk_surface(Checker::Checker* c, Ast::Node* n, int ceiling, Slice<StabilityDep>& out,
                             Collections::Set<Ast::Symbol*>& visited, Ast::Symbol* root, int depth);
 static void st_consider_symbol(Checker::Checker* c, Ast::Symbol* raw, int ceiling, Slice<StabilityDep>& out,
                                Collections::Set<Ast::Symbol*>& visited, Ast::Symbol* root, int depth) {
     if (!raw || depth > 10) return;
-    if (stability_symbol_internal(raw)) return;
     auto sym = stability_resolve_alias(c, raw);
     if (!sym) sym = raw;
     if (same_symbol(c, sym, root)) return;
-    if (sym != raw && stability_symbol_internal(sym)) return;
     StabilityInfo info = declared_stability_of_symbol(c, sym);
     int level = stability_level_of_tag(info.tag);
     if (level > ceiling) {
@@ -9433,6 +9847,10 @@ static void st_consider_symbol(Checker::Checker* c, Ast::Symbol* raw, int ceilin
             }
         if (!dup) out.push(StabilityDep{sym->name(), info.decl, level});
     }
+    // A child with an explicit @stability tag is a boundary: its declared
+    // level contributes to the parent surface and its internals are not
+    // expanded through the parent.
+    if (info.tag.n) return;
     if (visited.has(sym)) return;
     visited.add(sym);
     for (auto d : sym->declarations()) {
@@ -9440,9 +9858,186 @@ static void st_consider_symbol(Checker::Checker* c, Ast::Symbol* raw, int ceilin
         st_walk_surface(c, d, ceiling, out, visited, root, depth + 1);
     }
 }
+static Ast::Symbol* st_resolve_alias_for_base(Checker::Checker* c, Ast::Symbol* sym) {
+    Collections::Set<Ast::Symbol*> seen{};
+    while (sym && (sym->flags() & Ast::SymbolFlagsAlias) && !seen.has(sym)) {
+        seen.add(sym);
+        if (!symbol_has_alias_declaration(sym)) break;
+        auto next = c->get_immediate_aliased_symbol(sym);
+        if (!next || next == sym) break;
+        sym = next;
+    }
+    return sym;
+}
+static Ast::Symbol* st_heritage_base_symbol(Checker::Checker* c, Ast::Node* element) {
+    if (!element) return nullptr;
+    if (element->kind == Ast::KindTypeReference) {
+        auto tn = element->as_type_reference_node()->type_name;
+        if (!tn) return nullptr;
+        if (tn->kind == Ast::KindIdentifier) return c->get_symbol_at_location(tn);
+        if (tn->kind == Ast::KindQualifiedName) {
+            auto qn = tn->as_qualified_name();
+            return qn->right ? c->get_symbol_at_location(qn->right) : nullptr;
+        }
+        return nullptr;
+    }
+    if (element->kind == Ast::KindExpressionWithTypeArguments) {
+        auto e = element->as_expression_with_type_arguments()->expression;
+        if (!e) return nullptr;
+        if (e->kind == Ast::KindIdentifier) return c->get_symbol_at_location(e);
+        if (e->kind == Ast::KindPropertyAccessExpression) {
+            auto pa = e->as_property_access_expression();
+            return pa->name() ? c->get_symbol_at_location(pa->name()) : nullptr;
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+static bool st_optional_member_declaration(Checker::Checker* c, Ast::Node* member) {
+    if (!member) return false;
+    auto msym = c->get_symbol_of_declaration(member);
+    if (stability_symbol_internal(msym)) return true;
+    auto kind = member->kind;
+    if (kind != Ast::KindPropertySignature && kind != Ast::KindMethodSignature &&
+        kind != Ast::KindPropertyDeclaration && kind != Ast::KindMethodDeclaration)
+        return false;
+    if (!Ast::has_question_token(member)) return false;
+    auto sf = Ast::get_source_file_of_node(member);
+    return declaration_stability_tag_full(sf, member).n != 0;
+}
+static bool st_optional_tagged_base(Checker::Checker* c, Ast::Symbol* symbol) {
+    if (!symbol) return false;
+    Collections::Set<Ast::Symbol*> seen{};
+    Slice<Ast::Symbol*> pending{};
+    pending.push(symbol);
+    int work = 0;
+    while (len(pending) > 0) {
+        auto current = pending[len(pending) - 1];
+        pending.pop();
+        if (!current) return false;
+        if (!(current->flags() & (Ast::SymbolFlagsInterface | Ast::SymbolFlagsClass))) return false;
+        if (len(current->declarations()) == 0) return false;
+        if (++work > 512) return false;
+        if (seen.has(current)) continue;
+        seen.add(current);
+        for (auto declaration : current->declarations()) {
+            if (!declaration) return false;
+            if (declaration->kind != Ast::KindInterfaceDeclaration &&
+                declaration->kind != Ast::KindClassDeclaration &&
+                declaration->kind != Ast::KindClassExpression)
+                return false;
+            for (auto member : declaration->members())
+                if (!st_optional_member_declaration(c, member)) return false;
+            if (declaration->kind == Ast::KindInterfaceDeclaration) {
+                for (auto node : Ast::get_extends_heritage_clause_elements(declaration)) {
+                    auto base = st_heritage_base_symbol(c, node);
+                    if (!base) return false;
+                    pending.push(st_resolve_alias_for_base(c, base));
+                }
+            } else if (len(Ast::get_extends_heritage_clause_elements(declaration)) != 0) {
+                auto declared = c->get_declared_type_of_symbol(current);
+                if (!declared) return false;
+                auto bases = c->get_base_types(declared);
+                if (len(bases) == 0) return false;
+                for (auto base : bases) {
+                    if (!base || !base->symbol()) return false;
+                    pending.push(base->symbol());
+                }
+            }
+        }
+    }
+    return true;
+}
+static bool st_in_heritage(Ast::Node* n) {
+    for (auto p = n ? n->parent : nullptr; p; p = p->parent) {
+        if (p->kind == Ast::KindHeritageClause) return true;
+        if (p->kind == Ast::KindInterfaceDeclaration || p->kind == Ast::KindClassDeclaration ||
+            p->kind == Ast::KindClassExpression)
+            return false;
+    }
+    return false;
+}
+static bool st_heritage_owner_is_class(Ast::Node* n) {
+    for (auto p = n ? n->parent : nullptr; p; p = p->parent) {
+        if (p->kind == Ast::KindHeritageClause) continue;
+        return p->kind == Ast::KindClassDeclaration || p->kind == Ast::KindClassExpression;
+    }
+    return false;
+}
+static bool st_is_tag_boundary_kind(Ast::Kind kind) {
+    switch (kind) {
+        case Ast::KindPropertySignature:
+        case Ast::KindPropertyDeclaration:
+        case Ast::KindMethodSignature:
+        case Ast::KindMethodDeclaration:
+        case Ast::KindGetAccessor:
+        case Ast::KindSetAccessor:
+        case Ast::KindCallSignature:
+        case Ast::KindConstructSignature:
+        case Ast::KindIndexSignature:
+        case Ast::KindParameter: return true;
+        default: return false;
+    }
+}
+static bool st_is_internal_member_kind(Ast::Kind kind) {
+    switch (kind) {
+        case Ast::KindPropertySignature:
+        case Ast::KindPropertyDeclaration:
+        case Ast::KindMethodSignature:
+        case Ast::KindMethodDeclaration:
+        case Ast::KindGetAccessor:
+        case Ast::KindSetAccessor:
+        case Ast::KindParameter: return true;
+        default: return false;
+    }
+}
+static Str st_boundary_name(Ast::Node* n) {
+    if (!n) return {};
+    switch (n->kind) {
+        case Ast::KindCallSignature: return "call signature";
+        case Ast::KindConstructSignature: return "construct signature";
+        case Ast::KindIndexSignature: return "index signature";
+        default: break;
+    }
+    if (auto name = n->name()) return Scanner::get_text_of_node(name);
+    return {};
+}
 static void st_walk_surface(Checker::Checker* c, Ast::Node* n, int ceiling, Slice<StabilityDep>& out,
                             Collections::Set<Ast::Symbol*>& visited, Ast::Symbol* root, int depth) {
     if (!n || depth > 40) return;
+    if (st_is_internal_member_kind(n->kind)) {
+        auto sf0 = Ast::get_source_file_of_node(n);
+        if (declaration_internal_tag(sf0, n)) return;
+    }
+    if (depth > 0 && st_is_tag_boundary_kind(n->kind)) {
+        auto sf = Ast::get_source_file_of_node(n);
+        auto tag = declaration_stability_tag_full(sf, n);
+        if (tag.n) {
+            int level = stability_level_of_tag(tag);
+            if (level > ceiling) {
+                Str name = st_boundary_name(n);
+                if (name.n) {
+                    bool dup = false;
+                    for (auto& d : out)
+                        if (d.name == name) {
+                            dup = true;
+                            break;
+                        }
+                    if (!dup) out.push(StabilityDep{name, n, level});
+                }
+            }
+            return;
+        }
+    }
+    if ((n->kind == Ast::KindTypeReference || n->kind == Ast::KindExpressionWithTypeArguments) &&
+        st_in_heritage(n)) {
+        auto base = st_heritage_base_symbol(c, n);
+        auto resolved = st_resolve_alias_for_base(c, base);
+        if (st_optional_tagged_base(c, resolved)) return;
+        if (st_heritage_owner_is_class(n) &&
+            !(resolved && (resolved->flags() & (Ast::SymbolFlagsClass | Ast::SymbolFlagsInterface))))
+            return;
+    }
     if (n->kind == Ast::KindTypeReference) {
         auto tr = n->as_type_reference_node();
         auto tn = tr->type_name;
@@ -9543,10 +10138,12 @@ static void rule_apiStabilityLeak(RuleContext& ctx) {
     for (auto name : names) {
         auto export_symbol = exports->get(name);
         if (!export_symbol) continue;
-        if (stability_symbol_internal(export_symbol)) continue;
+        {
+            Slice<StModuleSym> visiting{};
+            if (stability_export_internal(ctx.c, module_symbol, export_symbol, visiting)) continue;
+        }
         auto target = stability_resolve_alias(ctx.c, export_symbol);
         if (!target) target = export_symbol;
-        if (target != export_symbol && stability_symbol_internal(target)) continue;
         int ceiling = api_stability_ceiling(ctx.c, ctx.sf, export_symbol);
         if (ceiling >= 2) continue;
         // Location in this file naming the export.
@@ -9565,7 +10162,9 @@ static void rule_apiStabilityLeak(RuleContext& ctx) {
             auto* texports = ctx.c->get_exports_of_module(target);
             if (texports) {
                 for (auto [mname, member] : Ast::SymbolMap::all(texports)) {
-                    if (!member || stability_symbol_internal(member)) continue;
+                    if (!member) continue;
+                    Slice<StModuleSym> visiting{};
+                    if (stability_export_internal(ctx.c, target, member, visiting)) continue;
                     st_consider_symbol(ctx.c, member, ceiling, deps, visited, target, 0);
                 }
             }
