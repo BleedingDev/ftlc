@@ -702,7 +702,9 @@ static void rule_promiseInEffectSuccess(RuleContext& ctx) {
             if (!Ast::is_function_like(node) && node->parent) ctx.matched->set(node->parent, true);
             continue;
         }
-        if (!Ast::is_expression(node) || Ast::is_declaration_name(node)) continue;
+        if (!Ast::is_expression(node) || Ast::is_part_of_type_node(node) ||
+            Ast::is_declaration_name_or_import_property_name(node))
+            continue;
         if (type_equivalent_skip(node)) continue;
         Checker::Type* t = nullptr;
         if (Ast::is_call_expression(node)) {
@@ -1700,6 +1702,155 @@ static void rule_unnecessaryFailYieldableError(RuleContext& ctx) {
                 377019);
     }
 }
+
+static Str json_recommendation() {
+    return "Use `Schema.fromJsonString(Schema.Unknown)` for unknown shapes, `Schema.fromJsonString(schema)` for known "
+           "ones, or `Schema.toCodecJson(schema)` when working with JSON values instead of strings.";
+}
+static void run_global_json(RuleContext& ctx, int mode) {
+    // mode 0 = globalJson, 1 = globalJsonInEffect, 2 = preferSchemaOverJson
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        auto call = node->as_call_expression();
+        Str method{};
+        if (is_global_member(ctx.c, call->expression, "JSON", "parse")) method = "parse";
+        else if (is_global_member(ctx.c, call->expression, "JSON", "stringify")) method = "stringify";
+        else continue;
+        bool in_effect = in_effect_context(node);
+        Str m;
+        i32 code = 0;
+        if (mode == 2) {
+            if (!in_effect) continue;
+            m = Str("This code uses `JSON.parse` or `JSON.stringify`. ") + json_recommendation() +
+                " effect(preferSchemaOverJson)";
+            code = 377026;
+        } else {
+            if (in_effect != (mode == 1)) continue;
+            m = (mode == 1 ? Str("This Effect code uses `JSON.") : Str("This code uses `JSON.")) + method +
+                Str("`, which throws instead of failing with a typed error. ") + json_recommendation() +
+                sstr(mode == 1 ? " effect(globalJsonInEffect)" : " effect(globalJson)");
+            code = mode == 1 ? 377157 : 377156;
+        }
+        add_hit(ctx, node, m, code);
+    }
+}
+static void rule_globalJson(RuleContext& ctx) { run_global_json(ctx, 0); }
+static void rule_globalJsonInEffect(RuleContext& ctx) { run_global_json(ctx, 1); }
+static void rule_preferSchemaOverJson(RuleContext& ctx) { run_global_json(ctx, 2); }
+
+static void rule_preferSchemaTaggedError(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindClassDeclaration) continue;
+        auto elems = Ast::get_heritage_elements(node, Ast::KindExtendsKeyword);
+        for (auto el : elems) {
+            if (!el || el->kind != Ast::KindExpressionWithTypeArguments) continue;
+            auto expr = el->as_expression_with_type_arguments()->expression;
+            Ast::Node* found = nullptr;
+            walk(expr, [&](Ast::Node* n) {
+                if (!found && Ast::is_property_access_expression(n)) {
+                    auto pa = n->as_property_access_expression();
+                    if (pa->name() && pa->name()->text() == "TaggedError" && pa->expression &&
+                        Ast::is_identifier(pa->expression) && pa->expression->text() == "Data")
+                        found = n;
+                }
+            });
+            if (!found) continue;
+            Ast::Node* className = node->name();
+            if (!className) className = found;
+            add_hit(ctx, className,
+                    "Prefer `Schema.TaggedError` over `Data.TaggedError` for an explicit schema contract. "
+                    "effect(preferSchemaTaggedError)",
+                    377139);
+            break;
+        }
+    }
+}
+static bool is_schema_class_symbol(Checker::Checker* c, Ast::Node* expr) {
+    auto cls = class_declaration_of(c, expr);
+    if (!cls) return false;
+    auto elems = Ast::get_heritage_elements(cls, Ast::KindExtendsKeyword);
+    for (auto el : elems) {
+        if (!el || el->kind != Ast::KindExpressionWithTypeArguments) continue;
+        auto ex = el->as_expression_with_type_arguments()->expression;
+        bool found = false;
+        walk(ex, [&](Ast::Node* n) {
+            if (found) return;
+            if (Ast::is_property_access_expression(n)) {
+                auto pa = n->as_property_access_expression();
+                if (pa->name() && pa->name()->text() == "Class") found = true;
+            }
+        });
+        if (found) return true;
+    }
+    return false;
+}
+static void rule_instanceOfSchema(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindBinaryExpression) continue;
+        auto b = node->as_binary_expression();
+        if (!b->operator_token || b->operator_token->kind != Ast::KindInstanceOfKeyword) continue;
+        if (!is_schema_class_symbol(ctx.c, b->right)) continue;
+        add_hit(ctx, node,
+                "This code uses `instanceof` with an Effect Schema type. `Schema.is` is the schema-aware runtime "
+                "check for this case. effect(instanceOfSchema)",
+                377042);
+    }
+}
+static void rule_lazyEffect(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindPropertySignature) continue;
+        auto type = node->type();
+        if (!type || type->kind != Ast::KindFunctionType) continue;
+        auto ft = type->as_function_type_node();
+        auto ret_type = ft->FunctionLikeBase::type;
+        if (!ret_type) continue;
+        auto rt = ctx.c->get_type_from_type_node(ret_type);
+        EffectParts parts;
+        if (!strict_effect_type(ctx.c, rt, parts)) continue;
+        auto parent = Ast::find_ancestor(node, [](Ast::Node* n) { return n->kind == Ast::KindInterfaceDeclaration; });
+        if (!parent) continue;
+        auto iname = parent->name();
+        auto mname = node->name();
+        if (!iname || !mname) continue;
+        Str m = Str("Interface '") + iname->text() + "' member '" + mname->text() +
+                  "' returns a lazy Effect. Effect is already lazy, so wrapping it in a zero-argument function adds "
+                  "unnecessary indirection. effect(lazyEffect)";
+        add_hit(ctx, node, m, 377091);
+    }
+}
+static void rule_errorPayloadShadowsName(RuleContext& ctx) {
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindClassDeclaration) continue;
+        auto elems = Ast::get_heritage_elements(node, Ast::KindExtendsKeyword);
+        if (!len(elems)) continue;
+        auto el = elems[0];
+        if (!el || el->kind != Ast::KindExpressionWithTypeArguments) continue;
+        auto ewa = el->as_expression_with_type_arguments();
+        bool is_tagged = false;
+        walk(ewa->expression, [&](Ast::Node* n) {
+            if (Ast::is_property_access_expression(n)) {
+                auto pa = n->as_property_access_expression();
+                if (pa->name() && pa->name()->text() == "TaggedError") is_tagged = true;
+            }
+        });
+        if (!is_tagged || !ewa->type_arguments) continue;
+        for (auto arg : ewa->type_arguments->nodes) {
+            if (!arg || arg->kind != Ast::KindTypeLiteral) continue;
+            for (auto member : arg->members()) {
+                auto name = member->name();
+                if (name && ((Ast::is_identifier(name) && name->text() == "name") ||
+                             (Ast::is_string_literal(name) && name->text() == "name"))) {
+                    add_hit(ctx, ewa->expression,
+                            "The payload field `name` shadows this error's own `name`, so logs and `String(error)` "
+                            "show the field value instead of the error type. Consider renaming it. "
+                            "effect(errorPayloadShadowsName)",
+                            377145);
+                    return;
+                }
+            }
+        }
+    }
+}
 using RuleFn = void (*)(RuleContext&);
 static RuleFn rule_function(Str name) {
     if (name == "floatingEffect") return rule_floatingEffect;
@@ -1744,6 +1895,13 @@ static RuleFn rule_function(Str name) {
     if (name == "schemaSync") return rule_schemaSync;
     if (name == "schemaSyncInEffect") return rule_schemaSyncInEffect;
     if (name == "unnecessaryFailYieldableError") return rule_unnecessaryFailYieldableError;
+    if (name == "globalJson") return rule_globalJson;
+    if (name == "globalJsonInEffect") return rule_globalJsonInEffect;
+    if (name == "preferSchemaOverJson") return rule_preferSchemaOverJson;
+    if (name == "preferSchemaTaggedError") return rule_preferSchemaTaggedError;
+    if (name == "instanceOfSchema") return rule_instanceOfSchema;
+    if (name == "lazyEffect") return rule_lazyEffect;
+    if (name == "errorPayloadShadowsName") return rule_errorPayloadShadowsName;
     return nullptr;
 }
 
@@ -1833,6 +1991,9 @@ static Slice<Ast::Diagnostic*> run(Compiler::Program* prog, TsOptions::ParsedCom
         if (skip_all) continue;
         auto* c = prog->checker_pool->file_associations[sf];
         if (!c) continue;
+        // Type queries below use the file's owning checker. Do the ordinary
+        // semantic check first so the checker has its file state established.
+        c->check_source_file(sf, false);
         for (auto& rd : known_rules) {
             Str name = Str(rd.name, int(strlen(rd.name)));
             auto fn = rule_function(name);
