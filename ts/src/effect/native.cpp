@@ -1124,7 +1124,13 @@ static bool function_is_effect_callback(Ast::Node* fn) {
     if (n == "gen" || n == "fn" || n == "fnUntraced" || n == "sync" || n == "suspend" || n == "promise" ||
         n == "callback" || n == "try" || n == "tryPromise") {
         // A callback argument (not the receiver of a property method).
-        return len(((Ast::Node*)call)->arguments()) > 0 && ((Ast::Node*)call)->arguments()[0] == fn;
+        if (!(len(((Ast::Node*)call)->arguments()) > 0 && ((Ast::Node*)call)->arguments()[0] == fn)) return false;
+        if (n == "fn" || n == "fnUntraced") {
+            // Only a generator passed to Effect.fn runs in an Effect context.
+            return (fn->kind == Ast::KindFunctionExpression && fn->as_function_expression()->asterisk_token) ||
+                   (fn->kind == Ast::KindFunctionDeclaration && fn->as_function_declaration()->asterisk_token);
+        }
+        return true;
     }
     return false;
 }
@@ -1153,11 +1159,22 @@ static bool is_reference_to_global(Checker::Checker* c, Ast::Node* node, Str nam
     return same_symbol(c, g, sym);
 }
 static bool is_global_member(Checker::Checker* c, Ast::Node* expr, Str global_name, Str member) {
-    if (!expr || !Ast::is_property_access_expression(expr)) return false;
+    if (!expr) return false;
+    if (expr->kind == Ast::KindElementAccessExpression) {
+        auto ea = expr->as_element_access_expression();
+        auto arg = skip_parens(ea->argument_expression);
+        if (!arg || arg->kind != Ast::KindStringLiteral || arg->text() != member) return false;
+        auto g = global_symbol(c, global_name);
+        auto recv = const_alias_target(c, c->get_symbol_at_location(ea->expression));
+        return g && recv && same_symbol(c, g, recv);
+    }
+    if (!Ast::is_property_access_expression(expr)) return false;
     auto pa = expr->as_property_access_expression();
     if (!pa->name() || pa->name()->text() != member) return false;
     auto g = global_symbol(c, global_name);
     if (!g) return false;
+    auto recv_sym = const_alias_target(c, c->get_symbol_at_location(pa->expression));
+    if (!recv_sym || !same_symbol(c, g, recv_sym)) return false;
     auto gt = c->get_type_of_symbol(g);
     if (!gt) return false;
     auto prop = c->get_property_of_type(gt, member);
@@ -6371,21 +6388,130 @@ static void rule_multipleEffectProvide(RuleContext& ctx) {
         }
     }
 }
+static bool tuple_has_variable_element(Checker::Type* t) {
+    if (!t) return false;
+    auto target = t->target();
+    auto tuple = target ? target->as_tuple_type() : nullptr;
+    if (!tuple) return false;
+    for (int i = 0; i < len(tuple->element_infos); ++i)
+        if (tuple->element_infos[i].flags & Checker::ElementFlagsVariable) return true;
+    return false;
+}
+static bool is_fixed_length_tuple(Checker::Type* t) {
+    return t && Checker::is_tuple_type(t) && !tuple_has_variable_element(t);
+}
+static bool is_global_array_type(Checker::Checker* c, Checker::Type* t) {
+    if (!t) return false;
+    if (c->global_array_type && c->is_reference_to_type(t, c->global_array_type)) return true;
+    if (c->global_readonly_array_type && c->is_reference_to_type(t, c->global_readonly_array_type)) return true;
+    return false;
+}
+static bool is_variable_length_array_type_impl(Checker::Checker* c, Checker::Type* t, int depth) {
+    if (!t || depth > 32) return false;
+    if (t->flags() & Checker::TypeFlagsUnion) {
+        auto members = t->types();
+        for (auto m : members)
+            if (!is_variable_length_array_type_impl(c, m, depth + 1)) return false;
+        return true;
+    }
+    if (t->flags() & Checker::TypeFlagsIntersection) {
+        auto members = t->types();
+        for (auto m : members)
+            if (is_fixed_length_tuple(m)) return false;
+        for (auto m : members)
+            if (is_variable_length_array_type_impl(c, m, depth + 1)) return true;
+        return false;
+    }
+    if (t->flags() & Checker::TypeFlagsInstantiable) {
+        auto constraint = c->get_base_constraint_of_type(t);
+        return constraint && constraint != t && is_variable_length_array_type_impl(c, constraint, depth + 1);
+    }
+    if (is_global_array_type(c, t)) return true;
+    return Checker::is_tuple_type(t) && tuple_has_variable_element(t);
+}
+static bool is_variable_length_array_type(Checker::Checker* c, Checker::Type* t) {
+    return is_variable_length_array_type_impl(c, t, 0);
+}
+static bool constraint_members(Checker::Checker* c, Checker::Type* t, Slice<Checker::Type*>& out) {
+    if (t && (t->flags() & Checker::TypeFlagsInstantiable)) {
+        auto constraint = c->get_base_constraint_of_type(t);
+        if (constraint) t = constraint;
+    }
+    out = union_members(t);
+    return len(out) > 0;
+}
+static bool is_variable_length_list_type(Checker::Checker* c, Checker::Type* t, int depth = 0) {
+    if (!t || depth > 32) return false;
+    Slice<Checker::Type*> members{};
+    if (!constraint_members(c, t, members)) return false;
+    for (auto m : members) {
+        Slice<Checker::Type*> constrained{};
+        if (!constraint_members(c, m, constrained)) return false;
+        for (auto cm : constrained) {
+            if (cm->flags() & Checker::TypeFlagsInstantiable) return false;
+            if (!is_global_array_type(c, cm) &&
+                !(Checker::is_tuple_type(cm) && tuple_has_variable_element(cm)))
+                return false;
+        }
+    }
+    return true;
+}
+static bool in_effect_object_try_callback(Checker::Checker* c, Ast::Node* node) {
+    for (auto cur = node; cur; cur = cur->parent) {
+        if (!Ast::is_function_like(cur)) continue;
+        auto p = cur->parent;
+        while (p && Ast::is_parenthesized_expression(p)) p = p->parent;
+        if (!p || p->kind != Ast::KindPropertyAssignment) return false;
+        auto obj = p->parent;
+        if (!obj || obj->kind != Ast::KindObjectLiteralExpression) return false;
+        auto call = obj->parent;
+        if (!call || call->kind != Ast::KindCallExpression) return false;
+        auto cc = call->as_call_expression();
+        if (!cc->arguments || len(cc->arguments->nodes) < 1 || cc->arguments->nodes[0] != obj) return false;
+        return is_effect_api2(c, cc->expression, "try") || is_effect_api2(c, cc->expression, "tryPromise");
+    }
+    return false;
+}
 static void rule_promiseInEffect(RuleContext& ctx, bool any) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         auto call = node->as_call_expression();
-        if (!is_global_member(ctx.c, call->expression, "Promise", any ? "any" : "all")) continue;
-        if (!in_effect_context(node)) continue;
+        const char* method = nullptr;
+        if (any) {
+            if (is_global_member(ctx.c, call->expression, "Promise", "race")) method = "race";
+            else if (is_global_member(ctx.c, call->expression, "Promise", "any")) method = "any";
+        } else {
+            if (is_global_member(ctx.c, call->expression, "Promise", "all")) method = "all";
+            else if (is_global_member(ctx.c, call->expression, "Promise", "allSettled")) method = "allSettled";
+        }
+        if (!method) continue;
+        if (!in_effect_context(node) && !in_effect_object_try_callback(ctx.c, node)) continue;
         if (!call->arguments || len(call->arguments->nodes) < 1) continue;
+        auto arg0 = call->arguments->nodes[0];
+        if (!arg0 || arg0->kind == Ast::KindSpreadElement) continue;
+        auto input = ctx.c->get_type_of_expression(arg0);
         Str msg;
-        if (any)
-            msg = sstr("This Effect code races promises with `Promise.any`; the losing promises keep running and are "
-                       "not interrupted. Use `Effect.raceAll` over Effect values instead. effect(promiseRaceInEffect)");
-        else
-            msg = sstr("`Promise.all` starts every promise at once with no concurrency bound, and they keep running "
-                       "when the fiber is interrupted. Use `Effect.forEach` with a concurrency option instead. "
-                       "effect(promiseAllInEffect)");
+        if (any) {
+            if (!is_variable_length_list_type(ctx.c, input)) continue;
+            if (strcmp(method, "race") == 0)
+                msg = sstr("This Effect code races promises with `Promise.race`; the losing promises keep running and "
+                           "are not interrupted. Use `Effect.raceAllFirst` over Effect values instead. "
+                           "effect(promiseRaceInEffect)");
+            else
+                msg = sstr("This Effect code races promises with `Promise.any`; the losing promises keep running and "
+                           "are not interrupted. Use `Effect.raceAll` over Effect values instead. "
+                           "effect(promiseRaceInEffect)");
+        } else {
+            if (!is_variable_length_array_type(ctx.c, input)) continue;
+            if (strcmp(method, "all") == 0)
+                msg = sstr("`Promise.all` starts every promise at once with no concurrency bound, and they keep "
+                           "running when the fiber is interrupted. Use `Effect.forEach` with a concurrency option "
+                           "instead. effect(promiseAllInEffect)");
+            else
+                msg = sstr("`Promise.allSettled` starts every promise at once with no concurrency bound, and they "
+                           "keep running when the fiber is interrupted. Use `Effect.all(..., { mode: \"result\" })` "
+                           "with a concurrency option instead. effect(promiseAllInEffect)");
+        }
         add_hit(ctx, call->expression, msg, any ? 377212 : 377198);
     }
 }
