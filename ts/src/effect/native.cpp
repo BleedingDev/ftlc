@@ -672,6 +672,11 @@ static bool explicit_promise_context(Checker::Checker* c, Ast::Node* node) {
     }
     return false;
 }
+static bool has_type_ancestor(Ast::Node* node) {
+    for (auto p = node->parent; p; p = p->parent)
+        if (p->kind >= Ast::KindFirstTypeNode && p->kind <= Ast::KindLastTypeNode) return true;
+    return false;
+}
 static bool type_equivalent_skip(Ast::Node* node) {
     auto parent = node->parent;
     if (!parent) return false;
@@ -702,7 +707,7 @@ static void rule_promiseInEffectSuccess(RuleContext& ctx) {
             if (!Ast::is_function_like(node) && node->parent) ctx.matched->set(node->parent, true);
             continue;
         }
-        if (!Ast::is_expression(node) || Ast::is_part_of_type_node(node) ||
+        if (!Ast::is_expression(node) || Ast::is_part_of_type_node(node) || has_type_ancestor(node) ||
             Ast::is_declaration_name_or_import_property_name(node))
             continue;
         if (type_equivalent_skip(node)) continue;
@@ -1802,6 +1807,7 @@ static void rule_lazyEffect(RuleContext& ctx) {
         auto type = node->type();
         if (!type || type->kind != Ast::KindFunctionType) continue;
         auto ft = type->as_function_type_node();
+        if (ft->FunctionLikeBase::parameters && len(ft->FunctionLikeBase::parameters->nodes)) continue;
         auto ret_type = ft->FunctionLikeBase::type;
         if (!ret_type) continue;
         auto rt = ctx.c->get_type_from_type_node(ret_type);
