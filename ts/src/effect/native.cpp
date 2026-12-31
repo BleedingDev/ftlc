@@ -8086,10 +8086,13 @@ static bool is_effect_module_expression(Checker::Checker* c, Ast::Node* node) {
 }
 struct MigrationEntry {
     const char* name;
-    int tag; // 1 removed, 2 renamed
+    int tag; // 1 removed, 2 renamed, 3 renamed with options note
     const char* text;
+    const char* options{};
 };
 static const MigrationEntry k_migrations[] = {
+    {"async", 3, "callback", "Note: in v4 the callback receives a Scheduler as 'this' context."},
+    {"either", 3, "result", "Note: returns Result.Result<A, E> instead of Either<E, A>. Use the Result module to work with the result."},
     {"makeLatch", 1, "Use Latch.make instead of Effect.makeLatch."},
     {"makeSemaphore", 1, "Use Semaphore.make instead of Effect.makeSemaphore."},
     {"catchAll", 2, "catch"},
@@ -8272,6 +8275,7 @@ static const MigrationEntry* migration_entry(Str name) {
 }
 static void rule_outdatedApi(RuleContext& ctx) {
     if (!is_effect_v4(ctx.c)) return;
+    int matches = 0;
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindPropertyAccessExpression) continue;
         auto pa = node->as_property_access_expression();
@@ -8287,16 +8291,26 @@ static void rule_outdatedApi(RuleContext& ctx) {
         b.write_string(sstr("This project targets Effect v4, but this code uses the Effect v3 API `"));
         b.write_string(nm);
         b.write_string(sstr("`. The referenced API belongs to the v3 surface rather than the configured v4 surface. "));
-        if (me->tag == 2) {
+        if (me->tag == 2 || me->tag == 3) {
             b.write_string(sstr("Renamed to "));
             b.write_string(sstr(me->text));
             b.write_string(sstr("."));
+            if (me->tag == 3 && me->options) {
+                b.write_string(sstr(" "));
+                b.write_string(sstr(me->options));
+            }
         } else {
             b.write_string(sstr(me->text));
         }
         b.write_string(sstr(" effect(outdatedApi)"));
         add_hit(ctx, pa->name(), copy_str(b.view()), 377052);
+        ++matches;
     }
+    if (matches > 0)
+        ctx.add(0, 0,
+                sstr("This project targets Effect v4, but this code uses Effect v3 APIs. The referenced API belongs to "
+                     "the v3 surface rather than the configured v4 surface. effect(outdatedApi)"),
+                377053);
 }
 static void flatten_type_union_members(Ast::Node* node, Slice<Ast::Node*>& out) {
     if (!node) return;
