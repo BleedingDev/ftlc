@@ -70,6 +70,9 @@ struct FS : Vfs::FS {
         name = Strings::trim_suffix(TsPath::get_base_file_name(config), ".json") + ".ftl.tsbuildinfo";
         file = TsPath::get_directory_path(config) + Str("/") + name;
         key = Strings::join(slice_of<Str>(self, pretty ? Str("pretty") : Str(), Strings::join(args, "\n")), "\n");
+#ifdef FTL_EFFECT
+        key = key + "\neffect:" + Strconv::format_uint(stamp_of(Effect::path()), 16);
+#endif
     }
     template <class T> T note(Question q, Str path, T answer, u64 hash) {
         if (!OsFS::bundled(path)) seen[q].store(path, hash);

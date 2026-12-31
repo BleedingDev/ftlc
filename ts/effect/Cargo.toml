@@ -1,0 +1,15 @@
+[package]
+name = "ftl_effect"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ets_shim = { path = "upstream/crates/ets_shim" }
+ets_etscheckerhooks = { path = "upstream/crates/ets_etscheckerhooks" }
+ets_etsexecutehooks = { path = "upstream/crates/ets_etsexecutehooks" }
+ets_rule = { path = "upstream/crates/ets_rule" }
+ets_etscore = { path = "upstream/crates/ets_etscore" }

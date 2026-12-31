@@ -282,6 +282,9 @@ struct LibHost : Compiler::CompilerHost {
     void trace(Diagnostics::Message* m, Slice<Any> a) override { in->trace(m, a); }
 };
 
+#ifdef FTL_EFFECT
+#include "cli/effect.cpp"
+#endif
 #include "cli/saved.cpp"
 #include "cli/watch.cpp"
 #include "cli/build.cpp"
@@ -436,11 +439,17 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     if (opts->version == Core::TSTrue || opts->help == Core::TSTrue || opts->all == Core::TSTrue) {
         if (opts->version != Core::TSTrue && opts->all != Core::TSTrue) return print_help(out, pretty), 0;
         out.write_string("ftl-ts " FTL_TS_VERSION " (TypeScript " + Core::version_of_port + ")\n");
+#ifdef FTL_EFFECT
+        out.write_string("Effect diagnostics 0.80.0 (tsrs 7.1.0)\n");
+#endif
         if (opts->all == Core::TSTrue) out.write_string(Str(all_options, sizeof all_options));
         return 0;
     }
     if (auto why = unsupported(opts)) return refuse(why);
     if (builds && opts->watch == Core::TSTrue) return refuse("--build --watch is not supported");
+#ifdef FTL_EFFECT
+    if (!given && (builds || opts->watch == Core::TSTrue)) Effect::load();
+#endif
     if (builds)
         return Building::run(cmd, cwd_str, pretty, disk, out, ::own([&](Saved::FS& project, Slice<Str> args) {
                                  return run(args, disk, cwd_str, out, libs, &project);
@@ -512,8 +521,9 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     Strings::Builder output;
     Collections::OrderedMap<Str, Any>* raw = nullptr;
     if (config != "") {
-        if (!fs.is_build) args.push(cwd_str);
-        fs.open(config, args, pretty);
+        auto key_args = args;
+        if (!fs.is_build) key_args.push(cwd_str);
+        fs.open(config, key_args, pretty);
         if (opts->incremental != Core::TSFalse && !len(fs.asked) && !fs.is_forced
             && fs.load(disk.read_file(TsPath::RootedFilePath(fs.file)).a))
             if (!is_watched && fs.old_key == fs.key && !fs.changed()) {
@@ -558,19 +568,39 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     if (saves || is_watched) fs.skip_known(prog);
     double t2 = seconds();
     usize m2 = arena_bytes();
+#ifdef FTL_EFFECT
+    // Release the provider's typed graph before constructing FTL's checkers.
+    Slice<Ast::Diagnostic*> effect_diags;
+    int effect = Effect::check(prog, cmd, config, args, effect_diags);
+    if (effect < 0) return refuse("Effect analysis failed; check libftl_effect.dylib beside the executable");
+    double effect_time = seconds() - t2;
+#endif
     prog->bind_source_files();
     double t3 = seconds();
     usize m3 = arena_bytes();
+#ifdef FTL_EFFECT
+    t3 -= effect_time; // Charge the semantic pass to Check time, not Bind time.
+#endif
     auto diags = prog->get_diagnostics();
+    bool blocking = len(diags) != 0;
+#ifdef FTL_EFFECT
+    if (len(effect_diags)) {
+        diags.push_all(effect_diags);
+        diags = Compiler::sort_and_deduplicate_diagnostics(diags);
+    }
+    blocking = blocking || effect == 1;
+#endif
     Emit::Written written;
     if (auto* o = prog->options(); o->no_emit != Core::TSTrue && o->list_files_only != Core::TSTrue
-        && !(len(diags) && o->no_emit_on_error == Core::TSTrue)) {
+        && !(blocking && o->no_emit_on_error == Core::TSTrue)) {
         Emit::write_files(prog, ::own([&](TsPath::RootedFilePath path, Str text) { return disk.write(path, text); }),
                           written);
+        blocking = blocking || len(written.diagnostics);
         diags.push_all(written.diagnostics);
         diags = Compiler::sort_and_deduplicate_diagnostics(diags);
     }
     report(diags);
+    if (!blocking) fs.errors = 0;
     if (prog->options()->list_emitted_files == Core::TSTrue)
         for (auto file : written.files) out.write_string("TSFILE: " + file + "\n");
     if (auto* o = prog->options(); o->explain_files == Core::TSTrue) prog->explain_files(&out, cwd);
@@ -637,7 +667,7 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     }
     bool is_all_written = !written.is_incomplete
         && (prog->options()->no_emit == Core::TSTrue || prog->options()->no_emit_on_error != Core::TSTrue);
-    fs.code = !len(diags) ? 0 : is_all_written ? 2 : 1;
+    fs.code = !blocking ? 0 : is_all_written ? 2 : 1;
     if (auto* o = prog->options(); saves && o->diagnostics != Core::TSTrue && o->extended_diagnostics != Core::TSTrue)
         fs.save();
     return fs.code;
