@@ -1878,55 +1878,6 @@ static void rule_effectFnIife(RuleContext& ctx) {
         add_hit(ctx, node, msg, 377011);
     }
 }
-static bool is_option_some_callback(Checker::Checker* c, Ast::Node* node) {
-    if (!node) return false;
-    node = skip_parens(node);
-    if (!node) return false;
-    if (is_effect_api(c, node, "some")) return true;
-    if (!Ast::is_function_like(node)) return false;
-    if (len(node->parameters()) != 1) return false;
-    auto body = node->body();
-    if (!body || body->kind == Ast::KindBlock) return false;
-    body = skip_parens(body);
-    if (!body || body->kind != Ast::KindCallExpression) return false;
-    auto call = body->as_call_expression();
-    if (!is_effect_api(c, call->expression, "some")) return false;
-    if (len(body->arguments()) != 1) return false;
-    auto arg = skip_parens(body->arguments()[0]);
-    auto param = node->parameters()[0]->name();
-    return arg && param && Ast::is_identifier(arg) && Ast::is_identifier(param) && arg->text() == param->text();
-}
-static void rule_mapSomeToAsSome(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        auto call = node->as_call_expression();
-        // Effect.map(effect, Option.some)
-        if (is_effect_api(ctx.c, call->expression, "map") && len(node->arguments()) == 2) {
-            if (is_option_some_callback(ctx.c, node->arguments()[1]))
-                add_hit(ctx, call->expression,
-                        "`Effect.asSome` expresses wrapping the success value in `Option.some` directly. "
-                        "effect(mapSomeToAsSome)",
-                        377114);
-            continue;
-        }
-        // x.pipe(Effect.map(Option.some))
-        if (Ast::is_property_access_expression(call->expression)) {
-            auto pa = call->expression->as_property_access_expression();
-            if (pa->name() && pa->name()->text() == "pipe") {
-                for (auto arg : node->arguments()) {
-                    if (!Ast::is_call_expression(arg)) continue;
-                    auto m = arg->as_call_expression();
-                    if (!is_effect_api(ctx.c, m->expression, "map")) continue;
-                    if (len(arg->arguments()) == 1 && is_option_some_callback(ctx.c, arg->arguments()[0]))
-                        add_hit(ctx, m->expression,
-                                "`Effect.asSome` expresses wrapping the success value in `Option.some` directly. "
-                                "effect(mapSomeToAsSome)",
-                                377114);
-                }
-            }
-        }
-    }
-}
 static Ast::Node* unwrap_duration_expr(Ast::Node* n) {
     return n ? Ast::skip_outer_expressions(n, Ast::OEKParentheses | Ast::OEKAssertions) : nullptr;
 }
@@ -10591,6 +10542,84 @@ static void rule_timeoutCatchTagToTimeoutOrElse(RuleContext& ctx) {
         }
     }
 }
+
+static bool pflow_step_has_type_arguments(PFlowStep& st) {
+    if (st.call && st.call->kind == Ast::KindCallExpression) {
+        auto call = st.call->as_call_expression();
+        if (call->type_arguments && len(call->type_arguments->nodes) > 0) return true;
+    }
+    if (st.callee && st.callee->parent && st.callee->parent->kind == Ast::KindCallExpression) {
+        auto call = st.callee->parent->as_call_expression();
+        if (call->expression == st.callee && call->type_arguments && len(call->type_arguments->nodes) > 0) return true;
+    }
+    return false;
+}
+static bool pflow_unwrap_identity_forwarder(RuleContext& ctx, Slice<PFlow>& flows, Ast::Node* node,
+                                            Ast::Node*& mapper_out, bool& has_type_args_out,
+                                            Ast::Node*& parameter_out) {
+    node = skip_parens(node);
+    mapper_out = node;
+    has_type_args_out = false;
+    parameter_out = nullptr;
+    if (!node) return false;
+    LazyFn lazy{};
+    if (!parse_lazy_fn(node, LZ_ATMOST1 | LZ_ATLEAST1, lazy)) return true;
+    if (len(lazy.params) != 1) return true;
+    auto parameter = lazy.params[0];
+    if (!parameter || parameter->kind != Ast::KindParameter) return true;
+    auto pd = parameter->as_parameter_declaration();
+    if (!pd || !pd->name() || pd->name()->kind != Ast::KindIdentifier || pd->dot_dot_dot_token || pd->initializer)
+        return true;
+    auto parameter_symbol = ctx.c->get_symbol_at_location(pd->name());
+    if (!parameter_symbol) return true;
+    auto expr = skip_parens(lazy.expr);
+    if (!expr) return true;
+    PFlow* flow = nullptr;
+    for (auto& f : flows)
+        if (f.node == expr) {
+            flow = &f;
+            break;
+        }
+    if (!flow || len(flow->steps) != 1) return true;
+    auto subject = skip_parens(flow->subject);
+    if (!subject || subject->kind != Ast::KindIdentifier) return true;
+    auto subject_symbol = ctx.c->get_symbol_at_location(subject);
+    if (!subject_symbol || !same_symbol(ctx.c, subject_symbol, parameter_symbol)) return true;
+    auto& step = flow->steps[0];
+    if (len(step.args) != 0) return true;
+    mapper_out = skip_parens(step.callee);
+    has_type_args_out = pflow_step_has_type_arguments(step);
+    parameter_out = parameter;
+    return true;
+}
+static bool pflow_is_option_some_mapper(RuleContext& ctx, Slice<PFlow>& flows, Ast::Node* node) {
+    Ast::Node* mapper = nullptr;
+    Ast::Node* parameter = nullptr;
+    bool has_type_args = false;
+    if (!pflow_unwrap_identity_forwarder(ctx, flows, node, mapper, has_type_args, parameter)) return false;
+    if (has_type_args) return false;
+    if (parameter) {
+        auto pd = parameter->as_parameter_declaration();
+        if (pd && (pd->question_token || pd->type)) return false;
+    }
+    if (!mapper) return false;
+    return is_option_api(ctx.c, mapper, "some");
+}
+static void rule_mapSomeToAsSome(RuleContext& ctx) {
+    if (!is_effect_v4(ctx.c)) return;
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (auto& step : flow.steps) {
+            if (len(step.args) != 1 || !is_effect_api2(ctx.c, step.callee, "map")) continue;
+            if (pflow_step_has_type_arguments(step) || !pflow_is_option_some_mapper(ctx, flows, step.args[0])) continue;
+            add_hit(ctx, step.callee,
+                    "`Effect.asSome` expresses wrapping the success value in `Option.some` directly. "
+                    "effect(mapSomeToAsSome)",
+                    377114);
+        }
+    }
+}
+
 
 
 // --- rule analysis helpers ---
