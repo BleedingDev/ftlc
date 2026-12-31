@@ -2110,30 +2110,55 @@ static void rule_effectSleepZeroToYieldNow(RuleContext& ctx) {
 static bool is_string_literal_text(Ast::Node* n, Str want) {
     return n && n->kind == Ast::KindStringLiteral && n->text() == want;
 }
-static void rule_obsoleteImports(RuleContext& ctx) {
+static void rule_obsoleteImportKind(RuleContext& ctx, bool schema) {
     if (!is_effect_v4(ctx.c)) return;
-    static const struct { const char* module; const char* alternative; i32 code; } table[] = {
-        {"@effect/schema/Schema", "Schema", 377128},
-        {"@effect/schema", "Schema", 377128},
-        {"@effect/match", "Match", 377129},
+    Str pkg = sstr(schema ? "@effect/schema" : "@effect/match");
+    Str prefix = pkg + Str("/");
+    i32 code = schema ? 377128 : 377129;
+    Str advice = sstr(schema
+                          ? "Schema is provided directly by `Schema` from `effect` (or `effect/Schema`). "
+                            "effect(obsoleteSchemaImport)"
+                          : "pattern matching is provided directly by `Match` from `effect` (or `effect/Match`). "
+                            "effect(obsoleteMatchImport)");
+    auto matches_pkg = [&](Str s) { return s == pkg || Strings::has_prefix(s, prefix); };
+    auto add = [&](Ast::Node* node, Str spec) {
+        Str m = Str("This module reference imports `") + spec +
+                Str("`, which is obsolete in Effect v4. In Effect v4, ") + advice;
+        add_hit(ctx, node, m, code);
     };
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindImportDeclaration) continue;
-        auto spec = node->as_import_declaration()->module_specifier;
-        if (!spec || spec->kind != Ast::KindStringLiteral) continue;
-        for (auto& entry : table) {
-            if (spec->text() != sstr(entry.module)) continue;
-            Str m = Str("This module reference imports `") + sstr(entry.module) +
-                    Str("`, which is obsolete in Effect v4. In Effect v4, ") +
-                    sstr(entry.code == 377128 ? "Schema is provided directly by `Schema` from `effect` (or "
-                                                "`effect/Schema`). effect(obsoleteSchemaImport)"
-                                              : "pattern matching is provided directly by `Match` from `effect` (or "
-                                                "`effect/Match`). effect(obsoleteMatchImport)");
-            add_hit(ctx, spec, m, entry.code);
-            break;
+    Slice<Ast::Node*> stmts = ctx.sf->statements ? Slice<Ast::Node*>(ctx.sf->statements->nodes) : Slice<Ast::Node*>{};
+    for (auto stmt : stmts) {
+        if (!stmt) continue;
+        if (stmt->kind == Ast::KindImportDeclaration) {
+            auto spec = stmt->as_import_declaration()->module_specifier;
+            if (spec && spec->kind == Ast::KindStringLiteral && matches_pkg(spec->text())) add(spec, spec->text());
+        } else if (stmt->kind == Ast::KindExportDeclaration) {
+            auto spec = stmt->as_export_declaration()->module_specifier;
+            if (spec && spec->kind == Ast::KindStringLiteral && matches_pkg(spec->text())) add(spec, spec->text());
+        } else if (stmt->kind == Ast::KindVariableStatement) {
+            auto list = stmt->as_variable_statement()->declaration_list;
+            if (!list || list->kind != Ast::KindVariableDeclarationList) continue;
+            auto decls = list->as_variable_declaration_list()->declarations;
+            if (!decls) continue;
+            for (auto decl : decls->nodes) {
+                if (!decl || decl->kind != Ast::KindVariableDeclaration) continue;
+                auto init = decl->as_variable_declaration()->initializer;
+                if (!init || init->kind != Ast::KindCallExpression) continue;
+                auto call = init->as_call_expression();
+                if (!call->expression || call->expression->kind != Ast::KindIdentifier ||
+                    call->expression->text() != "require")
+                    continue;
+                if (!call->arguments || len(call->arguments->nodes) != 1) continue;
+                auto arg = call->arguments->nodes[0];
+                if (!arg || arg->kind != Ast::KindStringLiteral) continue;
+                if (matches_pkg(arg->text())) add(arg, arg->text());
+            }
         }
     }
 }
+static void rule_obsoleteMatchImport(RuleContext& ctx) { rule_obsoleteImportKind(ctx, false); }
+static void rule_obsoleteSchemaImport(RuleContext& ctx) { rule_obsoleteImportKind(ctx, true); }
+
 static void rule_nodeBuiltinImport(RuleContext& ctx) {
     static const struct { const char* spec; const char* alt; const char* mod; const char* pkg; } table[] = {
         {"fs", "FileSystem", "fs", "effect"}, {"node:fs", "FileSystem", "fs", "effect"},
@@ -15615,7 +15640,8 @@ static RuleFn rule_function(Str name) {
     if (name == "preferSucceedSomeOrNone") return rule_preferSucceedSomeOrNone;
     if (name == "mapSomeToAsSome") return rule_mapSomeToAsSome;
     if (name == "effectSleepZeroToYieldNow") return rule_effectSleepZeroToYieldNow;
-    if (name == "obsoleteSchemaImport" || name == "obsoleteMatchImport") return rule_obsoleteImports;
+    if (name == "obsoleteSchemaImport") return rule_obsoleteSchemaImport;
+    if (name == "obsoleteMatchImport") return rule_obsoleteMatchImport;
     if (name == "nodeBuiltinImport") return rule_nodeBuiltinImport;
     if (name == "schemaStructWithTag") return rule_schemaStructWithTag;
     if (name == "effectTryWithoutCatch") return rule_effectTryWithoutCatch;
