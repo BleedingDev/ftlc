@@ -331,6 +331,67 @@ compare --noEmit -p hooks.json
 test "$(grep -c 'TS377050:' got)" = 1
 grep -q '\`Effect.succeed(1).pipe(...)\`' got
 rm -rf node_modules/react
+# API stability surfaces use the checker's inferred, shallow and resolved
+# types. Hidden overload bodies, nested named members and defaulted
+# conditionals must not produce false positives.
+cat > stability-dep.ts <<'TS'
+/** @stability experimental */
+export interface E { value: string }
+export interface Leaky { value: E }
+/** @stability experimental */
+export interface X { value: E }
+export declare const e: E;
+export const inferredObject = { value: e };
+export function inferredReturn() { return { value: e }; }
+export const objectAccessor = { get value() { return e; } };
+export class Accessor { get value() { return e; } }
+export const classExpression = class { value: E = e; };
+export declare function genericFunction<T>(x: E): T;
+export type GenericFunctionType = typeof genericFunction;
+TS
+cat > stability.ts <<'TS'
+import { E } from "./stability-dep.js";
+export { Leaky, inferredObject, inferredReturn, objectAccessor, Accessor, classExpression, GenericFunctionType } from "./stability-dep.js";
+/** @stability stable */
+export { Leaky as StableCeiling } from "./stability-dep.js";
+export * from "./stability-dep.js";
+export * as api from "./stability-dep.js";
+export function overloaded(x: string): string;
+export function overloaded(x: string | E): string { return ""; }
+export function hiddenImpl(x: string): string;
+export function hiddenImpl(x: string | E): string { return ""; }
+interface Hidden<T> { value: E }
+export interface ShallowNamed { hidden: Hidden<string> }
+interface DefaultHolder<T = string> { value: T extends string ? number : E }
+export declare const defaultInterface: DefaultHolder;
+type DefaultAlias<T = string> = T extends string ? number : E;
+export declare const defaultAlias: DefaultAlias;
+interface StructuralHolder<T> { value: T extends { value: string } ? number : E }
+export declare const structural: StructuralHolder<{ value: string }>;
+type CycleB = { a: CycleA; payload: E };
+type CycleA = { b: CycleB };
+export type CycleRoot = { b: CycleB };
+TS
+cat > stability.json <<'JSON'
+{"compilerOptions":{"module":"preserve","strict":true,"skipLibCheck":true,"types":[],
+"plugins":[{"name":"@effect/language-service","diagnostics":true,
+"diagnosticSeverity":{"apiStabilityLeak":"warning"}}]},
+"files":["stability.ts","stability-dep.ts"]}
+JSON
+compare --noEmit -p stability.json
+grep -q 'stability.ts.*`inferredObject` exposes `E`, an experimental API' got
+grep -q 'stability.ts.*`inferredReturn` exposes `E`, an experimental API' got
+grep -q 'stability.ts.*`objectAccessor` exposes `E`, an experimental API' got
+grep -q 'stability.ts.*`Accessor` exposes `E`, an experimental API' got
+grep -q 'stability.ts.*`classExpression` exposes `E`, an experimental API' got
+grep -q 'stability.ts.*`GenericFunctionType` exposes `E`, an experimental API' got
+grep -q 'stability.ts.*`StableCeiling` exposes `E`, an experimental API' got
+grep -q 'stability.ts.*`CycleRoot` exposes `E`, an experimental API' got
+if grep -q '\`ShallowNamed\` exposes' got; then exit 1; fi
+if grep -q '\`defaultInterface\` exposes' got; then exit 1; fi
+if grep -q '\`defaultAlias\` exposes' got; then exit 1; fi
+if grep -q '\`structural\` exposes' got; then exit 1; fi
+if grep -q '\`hiddenImpl\` exposes' got; then exit 1; fi
 # No plugin: no provider is needed.
 cp "$ftl" ./alone
 echo '{"extends":"./base.json","compilerOptions":{"plugins":[]},"files":["test.ts"]}' > plain.json

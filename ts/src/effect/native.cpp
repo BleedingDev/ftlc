@@ -16078,6 +16078,733 @@ done:
     visiting.pop();
     return result;
 }
+static bool st_optional_tagged_base(Checker::Checker* c, Ast::Symbol* symbol);
+static Str st_boundary_name(Ast::Node* n);
+
+enum class StTypeInspect { Shallow, Expand };
+
+struct StTypeWalker {
+    Checker::Checker* c{};
+    int ceiling{};
+    Slice<StabilityDep>* out{};
+    Ast::Symbol* root{};
+    Collections::Set<Checker::Type*> active_types{};
+    Collections::Set<Ast::Symbol*> active_symbols{};
+    Collections::Set<Checker::Signature*> active_sigs{};
+    int work{};
+    int max_work{24000};
+};
+
+static bool st_decl_is_non_public(Ast::Node* decl) {
+    if (!decl) return false;
+    if (Ast::has_syntactic_modifier(decl, Ast::ModifierFlagsPrivate | Ast::ModifierFlagsProtected)) return true;
+    auto name = Ast::get_name_of_declaration(decl);
+    if (name && name->kind == Ast::KindPrivateIdentifier) return true;
+    return false;
+}
+
+static bool st_symbol_is_non_public(Checker::Checker* c, Ast::Symbol* sym) {
+    if (!sym) return true;
+    if (stability_symbol_internal(sym)) return true;
+    for (auto d : sym->declarations()) {
+        if (!d) continue;
+        if (st_decl_is_non_public(d)) return true;
+        auto name = Ast::get_name_of_declaration(d);
+        if (name && name->kind == Ast::KindPrivateIdentifier) return true;
+    }
+    return false;
+}
+
+static bool st_should_inspect_symbol(Checker::Checker* c, Ast::Symbol* sym) {
+    if (!c || !sym) return false;
+    if (len(sym->declarations()) == 0) return false;
+    return !is_default_library_symbol(c, sym);
+}
+
+static void st_type_add_dep(StTypeWalker& w, Str name, Ast::Node* decl, int level) {
+    if (level <= w.ceiling || !name.n) return;
+    for (auto& dep : *w.out) {
+        if (dep.name == name) {
+            if (level > dep.level) {
+                dep.level = level;
+                dep.decl = decl;
+            }
+            return;
+        }
+    }
+    w.out->push(StabilityDep{name, decl, level});
+}
+
+static bool st_type_record_symbol_tag(StTypeWalker& w, Ast::Symbol* sym) {
+    if (!w.c || !sym) return false;
+    Ast::Symbol* resolved = stability_resolve_alias(w.c, sym);
+    if (!resolved) resolved = sym;
+    StabilityInfo info = declared_stability_of_symbol(w.c, sym);
+    if (!info.decl) return false;
+    if (same_symbol(w.c, sym, w.root) || same_symbol(w.c, resolved, w.root)) return true;
+    int level = stability_level_of_tag(info.tag);
+    Str name = resolved->name();
+    if (!name.n && info.decl) name = st_boundary_name(info.decl);
+    if (!name.n) name = sym->name();
+    st_type_add_dep(w, name, info.decl, level);
+    return true;
+}
+
+static bool st_type_record_decl_tag(StTypeWalker& w, Ast::Node* decl, Str fallback_name) {
+    if (!decl) return false;
+    Str tag = declaration_stability_tag_full(Ast::get_source_file_of_node(decl), decl);
+    if (!tag.n) return false;
+    int level = stability_level_of_tag(tag);
+    Str name = st_boundary_name(decl);
+    if (!name.n) name = fallback_name;
+    st_type_add_dep(w, name, decl, level);
+    return true;
+}
+
+static Ast::Symbol* st_declaring_class_of_decl(Checker::Checker* c, Ast::Node* decl) {
+    if (!c || !decl) return nullptr;
+    auto parent = decl->parent;
+    if (!parent) return nullptr;
+    if (parent->kind == Ast::KindInterfaceDeclaration || parent->kind == Ast::KindClassDeclaration ||
+        parent->kind == Ast::KindClassExpression)
+        return c->get_symbol_of_declaration(parent);
+    return nullptr;
+}
+
+static Ast::Symbol* st_member_declaring_symbol(Checker::Checker* c, Ast::Symbol* member) {
+    if (!c || !member) return nullptr;
+    for (auto d : member->declarations()) {
+        if (auto owner = st_declaring_class_of_decl(c, d)) return owner;
+    }
+    return nullptr;
+}
+
+static bool st_declaration_belongs_to_symbol(Checker::Checker* c, Ast::Node* decl, Ast::Symbol* sym) {
+    if (!c || !decl || !sym) return false;
+    for (auto d : sym->declarations())
+        if (d == decl) return true;
+    return false;
+}
+
+static Ast::Symbol* st_type_child_boundary_symbol(Checker::Checker* c, Checker::Type* t) {
+    if (!c || !t) return nullptr;
+    if (t->alias && t->alias->symbol_) {
+        StabilityInfo info = declared_stability_of_symbol(c, t->alias->symbol_);
+        if (info.decl) return t->alias->symbol_;
+    }
+    Ast::Symbol* sym = t->symbol();
+    if (!sym && (t->object_flags() & Checker::ObjectFlagsReference) && t->target()) sym = t->target()->symbol();
+    if (sym && declared_stability_of_symbol(c, sym).decl) return sym;
+    return nullptr;
+}
+
+static Str st_signature_display_name(Checker::Signature* raw) {
+    if (!raw) return {};
+    Ast::Node* decl = raw->declaration_;
+    if (decl) {
+        auto name = Ast::get_name_of_declaration(decl);
+        if (name) {
+            Str n = Scanner::get_text_of_node(name);
+            if (n.n) return n;
+        }
+        if (decl->kind == Ast::KindCallSignature) return sstr("call signature");
+        if (decl->kind == Ast::KindConstructSignature) return sstr("construct signature");
+        if (decl->kind == Ast::KindIndexSignature) return sstr("index signature");
+    }
+    if (raw->flags & Checker::SignatureFlagsConstruct) return sstr("constructor");
+    return sstr("call signature");
+}
+
+static Str st_member_display_name(Ast::Symbol* member) {
+    if (!member) return {};
+    Str name = member->name();
+    if (name.n) return name;
+    for (auto d : member->declarations()) {
+        Str n = st_boundary_name(d);
+        if (n.n) return n;
+    }
+    return sstr("call signature");
+}
+
+static Checker::Signature* st_raw_signature(Checker::Signature* sig) {
+    Checker::Signature* current = sig;
+    for (int i = 0; current && current->target && current->target != current && i < 64; ++i)
+        current = current->target;
+    return current ? current : sig;
+}
+
+static void st_type_walk(StTypeWalker& w, Checker::Type* t, StTypeInspect inspect,
+                         Ast::Symbol* sig_owner = nullptr);
+static void st_type_walk_member(StTypeWalker& w, Checker::Type* owner_type, Ast::Symbol* member,
+                                Ast::Symbol* owner_sym);
+
+static void st_type_walk_child_args(StTypeWalker& w, Checker::Type* t) {
+    if (!w.c || !t) return;
+    if (t->alias) {
+        for (auto arg : t->alias->type_arguments_) {
+            if (arg && arg != t) st_type_walk(w, arg, StTypeInspect::Shallow);
+        }
+    }
+    if (t->object_flags() & Checker::ObjectFlagsReference) {
+        auto args = w.c->get_type_arguments(t);
+        for (auto arg : args) {
+            if (arg && arg != t) st_type_walk(w, arg, StTypeInspect::Shallow);
+        }
+    }
+}
+
+static bool st_signature_boundary(StTypeWalker& w, Checker::Signature* raw, Ast::Symbol* owner) {
+    if (!w.c || !raw) return false;
+    Ast::Node* decl = raw->declaration_;
+    if (!decl) return false;
+    if (st_decl_is_non_public(decl)) return true;
+    Str tag = declaration_stability_tag_full(Ast::get_source_file_of_node(decl), decl);
+    if (tag.n) {
+        bool belongs = owner && st_declaration_belongs_to_symbol(w.c, decl, owner);
+        if (!belongs) {
+            st_type_add_dep(w, st_signature_display_name(raw), decl, stability_level_of_tag(tag));
+        }
+        return !belongs;
+    }
+    if (owner && st_declaration_belongs_to_symbol(w.c, decl, owner)) return false;
+    Ast::Symbol* declaring = st_declaring_class_of_decl(w.c, decl);
+    if (declaring && (!owner || !same_symbol(w.c, declaring, owner))) {
+        if (st_type_record_symbol_tag(w, declaring)) return true;
+    }
+    return false;
+}
+
+static void st_type_walk_signature(StTypeWalker& w, Checker::Signature* sig, Ast::Symbol* owner) {
+    if (!w.c || !sig) return;
+    Checker::Signature* raw = st_raw_signature(sig);
+    if (!raw) return;
+    if (w.active_sigs.has(raw)) return;
+    if (++w.work > w.max_work) return;
+    w.active_sigs.add(raw);
+    if (st_signature_boundary(w, raw, owner)) {
+        w.active_sigs.delete_(raw);
+        return;
+    }
+    for (auto tp : raw->type_parameters()) st_type_walk(w, tp, StTypeInspect::Shallow);
+    if (auto this_param = sig->this_parameter()) {
+        if (auto tt = w.c->get_type_of_symbol(this_param)) st_type_walk(w, tt, StTypeInspect::Shallow);
+    } else if (auto this_param = raw->this_parameter()) {
+        if (auto tt = w.c->get_type_of_symbol(this_param)) st_type_walk(w, tt, StTypeInspect::Shallow);
+    }
+    auto concrete_params = sig->parameters;
+    auto raw_params = raw->parameters;
+    int count = len(concrete_params) ? len(concrete_params) : len(raw_params);
+    for (int i = 0; i < count; ++i) {
+        Ast::Symbol* ps = i < len(concrete_params) ? concrete_params[i] : raw_params[i];
+        if (!ps) continue;
+        if (auto pt = w.c->get_type_of_symbol(ps)) st_type_walk(w, pt, StTypeInspect::Shallow);
+    }
+    Checker::Type* ret = w.c->get_return_type_of_signature(sig);
+    if (!ret && raw != sig) ret = w.c->get_return_type_of_signature(raw);
+    if (ret) st_type_walk(w, ret, StTypeInspect::Shallow);
+    w.active_sigs.delete_(raw);
+}
+
+static void st_type_walk_member(StTypeWalker& w, Checker::Type* owner_type, Ast::Symbol* member,
+                                Ast::Symbol* owner_sym) {
+    if (!w.c || !member) return;
+    if (member->flags() & Ast::SymbolFlagsTypeParameter) return;
+    if (st_symbol_is_non_public(w.c, member)) return;
+    Ast::Symbol* declaring = st_member_declaring_symbol(w.c, member);
+    if (declaring && owner_sym && !same_symbol(w.c, declaring, owner_sym)) {
+        if (st_optional_tagged_base(w.c, declaring)) return;
+        if (st_type_record_symbol_tag(w, declaring)) return;
+    }
+    for (auto d : member->declarations()) {
+        if (st_type_record_decl_tag(w, d, st_member_display_name(member))) return;
+    }
+    Checker::Type* member_type = nullptr;
+    if (owner_type) {
+        Str name = member->name();
+        if (name.n) member_type = w.c->get_type_of_property_of_type(owner_type, name);
+    }
+    if (!member_type) member_type = w.c->get_type_of_symbol(member);
+    if (member_type) st_type_walk(w, member_type, StTypeInspect::Shallow, member);
+}
+
+static void st_type_walk_index_info(StTypeWalker& w, Checker::IndexInfo* info, Ast::Symbol* owner) {
+    if (!w.c || !info) return;
+    Ast::Node* decl = info->declaration;
+    if (decl) {
+        if (st_decl_is_non_public(decl)) return;
+        if (st_type_record_decl_tag(w, decl, sstr("index signature"))) return;
+        Ast::Symbol* declaring = st_declaring_class_of_decl(w.c, decl);
+        if (declaring && owner && !same_symbol(w.c, declaring, owner)) {
+            if (st_optional_tagged_base(w.c, declaring)) return;
+            if (st_type_record_symbol_tag(w, declaring)) return;
+        }
+    }
+    if (info->key_type) st_type_walk(w, info->key_type, StTypeInspect::Shallow);
+    if (info->value_type) st_type_walk(w, info->value_type, StTypeInspect::Shallow);
+}
+
+static void st_type_walk_heritage_base(StTypeWalker& w, Checker::Type* base, StTypeInspect inspect);
+
+static void st_collect_declaration_surface(StTypeWalker& w, Checker::Type* t, StTypeInspect inspect,
+                                           Ast::Symbol* owner_sym) {
+    if (!w.c || !t) return;
+    if (!owner_sym) owner_sym = t->symbol();
+    if (!st_should_inspect_symbol(w.c, owner_sym)) return;
+    st_type_record_symbol_tag(w, owner_sym);
+    if (w.active_symbols.has(owner_sym)) return;
+    w.active_symbols.add(owner_sym);
+    if (inspect == StTypeInspect::Shallow) {
+        for (int kind = 0; kind < 2; ++kind) {
+            auto sigs = w.c->get_signatures_of_type(t, (Checker::SignatureKind)kind);
+            for (auto sig : sigs) st_type_walk_signature(w, sig, owner_sym);
+        }
+        auto bases = w.c->get_base_types(t);
+        for (auto base : bases) st_type_walk_heritage_base(w, base, StTypeInspect::Shallow);
+        w.active_symbols.delete_(owner_sym);
+        return;
+    }
+    if (t->object_flags() & Checker::ObjectFlagsInterface) {
+        auto it = t->as_interface_type();
+        for (auto tp : it->local_type_parameters()) st_type_walk(w, tp, StTypeInspect::Shallow);
+    }
+    auto props = w.c->get_properties_of_type(t);
+    for (auto prop : props) st_type_walk_member(w, t, prop, owner_sym);
+    for (int kind = 0; kind < 2; ++kind) {
+        auto sigs = w.c->get_signatures_of_type(t, (Checker::SignatureKind)kind);
+        for (auto sig : sigs) st_type_walk_signature(w, sig, owner_sym);
+    }
+    auto infos = w.c->get_index_infos_of_type(t);
+    for (auto info : infos) st_type_walk_index_info(w, info, owner_sym);
+    auto bases = w.c->get_base_types(t);
+    for (auto base : bases) st_type_walk_heritage_base(w, base, StTypeInspect::Expand);
+    w.active_symbols.delete_(owner_sym);
+}
+
+static void st_type_walk_tagged_heritage(StTypeWalker& w, Checker::Type* target,
+                                         Collections::Set<Checker::Type*>& seen) {
+    if (!w.c || !target || seen.has(target)) return;
+    if (!(target->object_flags() & (Checker::ObjectFlagsClass | Checker::ObjectFlagsInterface))) return;
+    seen.add(target);
+    auto bases = w.c->get_base_types(target);
+    for (auto base : bases) {
+        if (!base) continue;
+        Checker::Type* base_target = base;
+        if ((base->object_flags() & Checker::ObjectFlagsReference) && base->target()) base_target = base->target();
+        if (!(base_target->object_flags() & (Checker::ObjectFlagsClass | Checker::ObjectFlagsInterface))) continue;
+        Ast::Symbol* ts = base_target->symbol();
+        if (st_optional_tagged_base(w.c, ts)) continue;
+        Ast::Symbol* boundary = nullptr;
+        if (base->alias && base->alias->symbol_ &&
+            declared_stability_of_symbol(w.c, base->alias->symbol_).decl)
+            boundary = base->alias->symbol_;
+        else if (ts && declared_stability_of_symbol(w.c, ts).decl)
+            boundary = ts;
+        if (boundary) {
+            st_type_record_symbol_tag(w, boundary);
+            st_type_walk_child_args(w, base);
+            continue;
+        }
+        st_type_walk_tagged_heritage(w, base_target, seen);
+    }
+}
+
+static void st_type_walk_concrete_reference(StTypeWalker& w, Checker::Type* t) {
+    if (!w.c || !t) return;
+    Checker::Type* target = t->target();
+    Ast::Symbol* target_sym = target ? target->symbol() : nullptr;
+    Ast::Symbol* owner_sym = target_sym ? target_sym : t->symbol();
+    if (!st_should_inspect_symbol(w.c, target_sym ? target_sym : owner_sym)) return;
+    auto props = w.c->get_properties_of_type(t);
+    for (auto prop : props) st_type_walk_member(w, t, prop, owner_sym);
+    for (int kind = 0; kind < 2; ++kind) {
+        auto sigs = w.c->get_signatures_of_type(t, (Checker::SignatureKind)kind);
+        for (auto sig : sigs) st_type_walk_signature(w, sig, owner_sym);
+    }
+    auto infos = w.c->get_index_infos_of_type(t);
+    for (auto info : infos) st_type_walk_index_info(w, info, owner_sym);
+    Collections::Set<Checker::Type*> seen{};
+    st_type_walk_tagged_heritage(w, target, seen);
+}
+
+static void st_type_walk_heritage_base(StTypeWalker& w, Checker::Type* base, StTypeInspect inspect) {
+    if (!w.c || !base) return;
+    if (base->flags() & Checker::TypeFlagsIntersection) {
+        bool boundary = false;
+        if (base->alias && base->alias->symbol_ &&
+            declared_stability_of_symbol(w.c, base->alias->symbol_).decl)
+            boundary = true;
+        else if (base->symbol() && declared_stability_of_symbol(w.c, base->symbol()).decl)
+            boundary = true;
+        if (boundary) {
+            Ast::Symbol* b = base->alias && base->alias->symbol_ ? (Ast::Symbol*)base->alias->symbol_
+                                                                 : base->symbol();
+            st_type_record_symbol_tag(w, b);
+            st_type_walk_child_args(w, base);
+            return;
+        }
+        st_type_walk_child_args(w, base);
+        for (auto part : base->types()) st_type_walk_heritage_base(w, part, inspect);
+        return;
+    }
+    Checker::Type* target = base;
+    if ((base->object_flags() & Checker::ObjectFlagsReference) && base->target()) target = base->target();
+    if (!(target->object_flags() & (Checker::ObjectFlagsClass | Checker::ObjectFlagsInterface))) {
+        st_type_walk(w, base, StTypeInspect::Shallow);
+        return;
+    }
+    Ast::Symbol* ts = target->symbol();
+    if (st_optional_tagged_base(w.c, ts)) return;
+    Ast::Symbol* boundary = nullptr;
+    if (base->alias && base->alias->symbol_ && declared_stability_of_symbol(w.c, base->alias->symbol_).decl)
+        boundary = base->alias->symbol_;
+    else if (ts && declared_stability_of_symbol(w.c, ts).decl)
+        boundary = ts;
+    if (boundary) {
+        st_type_record_symbol_tag(w, boundary);
+        st_type_walk_child_args(w, base);
+        return;
+    }
+    if (inspect == StTypeInspect::Shallow) {
+        st_collect_declaration_surface(w, target, StTypeInspect::Shallow, ts);
+    } else if ((base->object_flags() & Checker::ObjectFlagsReference) && base->target() && base->target() != base) {
+        st_type_walk_concrete_reference(w, base);
+    } else {
+        st_collect_declaration_surface(w, target, StTypeInspect::Expand, ts);
+    }
+}
+
+static void st_type_walk_class_static(StTypeWalker& w, Checker::Type* t, StTypeInspect inspect) {
+    if (!w.c || !t) return;
+    Ast::Symbol* sym = t->symbol();
+    if (!sym || !st_should_inspect_symbol(w.c, sym)) return;
+    st_type_record_symbol_tag(w, sym);
+    if (inspect == StTypeInspect::Expand) {
+        if (auto instance = w.c->get_declared_type_of_symbol(sym))
+            st_type_walk(w, instance, StTypeInspect::Expand);
+        auto props = w.c->get_properties_of_type(t);
+        for (auto prop : props) {
+            if (!prop) continue;
+            Str n = prop->name();
+            if (n == "prototype") continue;
+            st_type_walk_member(w, t, prop, sym);
+        }
+    }
+    for (int kind = 0; kind < 2; ++kind) {
+        auto sigs = w.c->get_signatures_of_type(t, (Checker::SignatureKind)kind);
+        for (auto sig : sigs) st_type_walk_signature(w, sig, sym);
+    }
+}
+
+static void st_type_walk_mapped(StTypeWalker& w, Checker::Type* t) {
+    if (!w.c || !t) return;
+    if (auto sym = t->symbol()) st_type_record_symbol_tag(w, sym);
+    auto mapped = t->as_mapped_type();
+    if (mapped) {
+        if (mapped->constraint_type) st_type_walk(w, mapped->constraint_type, StTypeInspect::Shallow);
+        if (mapped->name_type) st_type_walk(w, mapped->name_type, StTypeInspect::Shallow);
+        if (mapped->template_type) st_type_walk(w, mapped->template_type, StTypeInspect::Shallow);
+    }
+    Ast::Symbol* owner = t->symbol();
+    auto props = w.c->get_properties_of_type(t);
+    for (auto prop : props) st_type_walk_member(w, t, prop, owner);
+}
+
+static void st_type_walk_body(StTypeWalker& w, Checker::Type* t, StTypeInspect inspect,
+                              Ast::Symbol* sig_owner) {
+    if (!w.c || !t) return;
+    if (inspect == StTypeInspect::Shallow) {
+        if (Ast::Symbol* boundary = st_type_child_boundary_symbol(w.c, t)) {
+            st_type_record_symbol_tag(w, boundary);
+            st_type_walk_child_args(w, t);
+            return;
+        }
+    }
+    if (t->alias) {
+        st_type_record_symbol_tag(w, t->alias->symbol_);
+        for (auto arg : t->alias->type_arguments_) {
+            if (arg && arg != t) st_type_walk(w, arg, StTypeInspect::Shallow);
+        }
+    }
+    auto flags = t->flags();
+    if (flags & Checker::TypeFlagsTypeParameter) {
+        if (auto sym = t->symbol()) st_type_record_symbol_tag(w, sym);
+        if (auto constraint = w.c->get_constraint_of_type_parameter(t))
+            st_type_walk(w, constraint, StTypeInspect::Shallow);
+        if (auto def = w.c->get_default_from_type_parameter(t))
+            st_type_walk(w, def, StTypeInspect::Shallow);
+        return;
+    }
+    if (flags & Checker::TypeFlagsUnionOrIntersection) {
+        for (auto part : t->types()) st_type_walk(w, part, StTypeInspect::Shallow);
+        return;
+    }
+    if (flags & Checker::TypeFlagsConditional) {
+        auto cond = t->as_conditional_type();
+        if (cond->resolved_true_type) st_type_walk(w, cond->resolved_true_type, StTypeInspect::Shallow);
+        if (cond->resolved_false_type) st_type_walk(w, cond->resolved_false_type, StTypeInspect::Shallow);
+        if (!cond->resolved_true_type && !cond->resolved_false_type) {
+            if (cond->check_type) st_type_walk(w, cond->check_type, StTypeInspect::Shallow);
+            if (cond->extends_type) st_type_walk(w, cond->extends_type, StTypeInspect::Shallow);
+        }
+        return;
+    }
+    if (flags & Checker::TypeFlagsIndexedAccess) {
+        auto ia = t->as_indexed_access_type();
+        if (ia->object_type) st_type_walk(w, ia->object_type, StTypeInspect::Shallow);
+        if (ia->index_type) st_type_walk(w, ia->index_type, StTypeInspect::Shallow);
+        return;
+    }
+    if (flags & Checker::TypeFlagsIndex) {
+        if (auto idx = t->as_index_type()) st_type_walk(w, idx->target_, StTypeInspect::Shallow);
+        return;
+    }
+    if (flags & Checker::TypeFlagsTemplateLiteral) {
+        auto tl = t->as_template_literal_type();
+        for (auto part : tl->types_) st_type_walk(w, part, StTypeInspect::Shallow);
+        return;
+    }
+    if (flags & Checker::TypeFlagsStringMapping) {
+        if (auto sym = t->symbol()) st_type_record_symbol_tag(w, sym);
+        st_type_walk(w, t->as_string_mapping_type()->target_, StTypeInspect::Shallow);
+        return;
+    }
+    if (flags & Checker::TypeFlagsSubstitution) {
+        auto sub = t->as_substitution_type();
+        if (sub->base_type) st_type_walk(w, sub->base_type, StTypeInspect::Shallow);
+        if (sub->constraint) st_type_walk(w, sub->constraint, StTypeInspect::Shallow);
+        return;
+    }
+    if (flags & Checker::TypeFlagsObject) {
+        auto oflags = t->object_flags();
+        if (oflags & (Checker::ObjectFlagsReverseMapped | Checker::ObjectFlagsEvolvingArray)) return;
+        if (oflags & Checker::ObjectFlagsInstantiationExpressionType) {
+            Ast::Symbol* owner = sig_owner ? sig_owner : t->symbol();
+            for (int kind = 0; kind < 2; ++kind) {
+                auto sigs = w.c->get_signatures_of_type(t, (Checker::SignatureKind)kind);
+                for (auto sig : sigs) st_type_walk_signature(w, sig, owner);
+            }
+            return;
+        }
+        if (oflags & (Checker::ObjectFlagsClass | Checker::ObjectFlagsInterface)) {
+            st_collect_declaration_surface(w, t, inspect, t->symbol());
+            return;
+        }
+        if ((oflags & Checker::ObjectFlagsAnonymous) && t->symbol() &&
+            (t->symbol()->flags() & Ast::SymbolFlagsClass)) {
+            st_type_walk_class_static(w, t, inspect);
+            return;
+        }
+        if (auto sym = t->symbol()) {
+            if (sym->flags() & (Ast::SymbolFlagsModule | Ast::SymbolFlagsValueModule |
+                                Ast::SymbolFlagsNamespaceModule)) {
+                st_type_record_symbol_tag(w, sym);
+                return;
+            }
+        }
+        if ((oflags & Checker::ObjectFlagsReference) && t->target() && t->target() != t) {
+            Checker::Type* target = t->target();
+            Ast::Symbol* target_sym = target->symbol();
+            if (st_should_inspect_symbol(w.c, target_sym)) st_type_record_symbol_tag(w, target_sym);
+            st_type_walk_child_args(w, t);
+            if (target->object_flags() & (Checker::ObjectFlagsClass | Checker::ObjectFlagsInterface)) {
+                if (!st_should_inspect_symbol(w.c, target_sym)) return;
+                if (inspect == StTypeInspect::Shallow) {
+                    st_collect_declaration_surface(w, target, StTypeInspect::Shallow, target_sym);
+                    return;
+                }
+                st_type_walk_concrete_reference(w, t);
+                return;
+            }
+            return;
+        }
+        if (oflags & Checker::ObjectFlagsMapped) {
+            st_type_walk_mapped(w, t);
+            return;
+        }
+        if (auto sym = t->symbol()) st_type_record_symbol_tag(w, sym);
+        Ast::Symbol* owner = t->symbol();
+        auto props = w.c->get_properties_of_type(t);
+        for (auto prop : props) st_type_walk_member(w, t, prop, owner);
+        for (int kind = 0; kind < 2; ++kind) {
+            auto sigs = w.c->get_signatures_of_type(t, (Checker::SignatureKind)kind);
+            for (auto sig : sigs) st_type_walk_signature(w, sig, owner);
+        }
+        auto infos = w.c->get_index_infos_of_type(t);
+        for (auto info : infos) st_type_walk_index_info(w, info, owner);
+        return;
+    }
+    if (flags & (Checker::TypeFlagsUniqueESSymbol | Checker::TypeFlagsEnum)) {
+        if (auto sym = t->symbol()) st_type_record_symbol_tag(w, sym);
+    }
+}
+
+static void st_type_walk(StTypeWalker& w, Checker::Type* t, StTypeInspect inspect,
+                         Ast::Symbol* sig_owner) {
+    if (!w.c || !t) return;
+    if (++w.work > w.max_work) return;
+    if (w.active_types.has(t)) return;
+    w.active_types.add(t);
+    st_type_walk_body(w, t, inspect, sig_owner);
+    w.active_types.delete_(t);
+}
+
+static void st_walk_typed_surface(Checker::Checker* c, Checker::Type* t, StTypeInspect inspect,
+                                  int ceiling, Slice<StabilityDep>& out, Ast::Symbol* root) {
+    if (!c || !t) return;
+    StTypeWalker w{};
+    w.c = c;
+    w.ceiling = ceiling;
+    w.out = &out;
+    w.root = root;
+    st_type_walk(w, t, inspect);
+}
+
+static bool st_type_node_is_shallow(Ast::Node* n) {
+    for (auto p = n ? n->parent : nullptr; p; p = p->parent) {
+        switch (p->kind) {
+            case Ast::KindPropertySignature:
+            case Ast::KindPropertyDeclaration:
+            case Ast::KindParameter:
+            case Ast::KindMethodSignature:
+            case Ast::KindMethodDeclaration:
+            case Ast::KindGetAccessor:
+            case Ast::KindSetAccessor:
+            case Ast::KindCallSignature:
+            case Ast::KindConstructSignature:
+            case Ast::KindIndexSignature:
+            case Ast::KindFunctionDeclaration:
+            case Ast::KindFunctionExpression:
+            case Ast::KindArrowFunction:
+            case Ast::KindConstructor:
+            case Ast::KindTypeReference:
+            case Ast::KindExpressionWithTypeArguments:
+            case Ast::KindUnionType:
+            case Ast::KindIntersectionType:
+            case Ast::KindConditionalType:
+                return true;
+            case Ast::KindTypeAliasDeclaration:
+            case Ast::KindInterfaceDeclaration:
+            case Ast::KindClassDeclaration:
+            case Ast::KindClassExpression:
+            case Ast::KindVariableDeclaration:
+            case Ast::KindVariableStatement:
+            case Ast::KindSourceFile:
+                return false;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
+static bool st_in_heritage_context(Ast::Node* n) {
+    for (auto p = n ? n->parent : nullptr; p; p = p->parent) {
+        if (p->kind == Ast::KindHeritageClause) return true;
+        if (p->kind == Ast::KindInterfaceDeclaration || p->kind == Ast::KindClassDeclaration ||
+            p->kind == Ast::KindClassExpression)
+            return false;
+    }
+    return false;
+}
+
+static bool st_symbol_has_overload_signatures(Ast::Symbol* sym) {
+    if (!sym) return false;
+    for (auto d : sym->declarations()) {
+        if (d && Ast::is_function_like(d) && !d->body()) return true;
+    }
+    return false;
+}
+
+static bool st_skip_overload_implementation(Ast::Symbol* sym, Ast::Node* decl) {
+    return decl && Ast::is_function_like(decl) && decl->body() && st_symbol_has_overload_signatures(sym);
+}
+
+static void st_walk_inferred_node(StTypeWalker& w, Ast::Node* d);
+static void st_walk_inferred_decls(StTypeWalker& w, Ast::Symbol* sym, int depth);
+
+static void st_walk_inferred_symbol(StTypeWalker& w, Ast::Symbol* sym, int depth,
+                                    Collections::Set<Ast::Symbol*>& seen_modules) {
+    if (!w.c || !sym || depth > 64) return;
+    if (sym->flags() & (Ast::SymbolFlagsModule | Ast::SymbolFlagsValueModule |
+                        Ast::SymbolFlagsNamespaceModule)) {
+        if (seen_modules.has(sym)) return;
+        seen_modules.add(sym);
+        auto exports = w.c->get_exports_of_module(sym);
+        if (!exports) return;
+        for (auto [mname, member] : Ast::SymbolMap::all(exports)) {
+            (void)mname;
+            if (!member) continue;
+            Slice<StModuleSym> visiting{};
+            if (stability_export_internal(w.c, sym, member, visiting)) continue;
+            Ast::Symbol* resolved = stability_resolve_alias(w.c, member);
+            if (!resolved) resolved = member;
+            st_walk_inferred_symbol(w, resolved, depth + 1, seen_modules);
+        }
+        return;
+    }
+    st_walk_inferred_decls(w, sym, depth);
+}
+
+static void st_walk_inferred_decls(StTypeWalker& w, Ast::Symbol* sym, int depth) {
+    if (!w.c || !sym || depth > 64) return;
+    bool has_overloads = st_symbol_has_overload_signatures(sym);
+    for (auto d : sym->declarations()) {
+        if (!d) continue;
+        if (has_overloads && Ast::is_function_like(d) && d->body()) continue;
+        st_walk_inferred_node(w, d);
+    }
+}
+
+static void st_walk_inferred_node(StTypeWalker& w, Ast::Node* d) {
+    if (!w.c || !d) return;
+    if (d->kind == Ast::KindClassDeclaration || d->kind == Ast::KindClassExpression) {
+        for (auto member : d->members()) st_walk_inferred_node(w, member);
+        return;
+    }
+    if (d->kind == Ast::KindVariableDeclaration) {
+        if (!d->type()) {
+            if (auto ds = w.c->get_symbol_of_declaration(d)) {
+                if (auto t = w.c->get_type_of_symbol(ds)) st_type_walk(w, t, StTypeInspect::Expand);
+            }
+        }
+        return;
+    }
+    if (d->kind == Ast::KindPropertyDeclaration || d->kind == Ast::KindPropertySignature) {
+        if (!d->type()) {
+            if (auto ms = w.c->get_symbol_of_declaration(d)) {
+                if (auto t = w.c->get_type_of_symbol(ms)) st_type_walk(w, t, StTypeInspect::Shallow);
+            }
+        }
+        return;
+    }
+    if (d->kind == Ast::KindFunctionDeclaration || d->kind == Ast::KindFunctionExpression ||
+        d->kind == Ast::KindArrowFunction || d->kind == Ast::KindMethodDeclaration ||
+        d->kind == Ast::KindConstructor || d->kind == Ast::KindGetAccessor ||
+        d->kind == Ast::KindSetAccessor || d->kind == Ast::KindCallSignature ||
+        d->kind == Ast::KindConstructSignature) {
+        for (auto p : d->parameters()) {
+            if (!p || p->type()) continue;
+            if (auto ps = w.c->get_symbol_of_declaration(p)) {
+                if (auto pt = w.c->get_type_of_symbol(ps)) st_type_walk(w, pt, StTypeInspect::Shallow);
+            }
+        }
+        if (!d->type()) {
+            if (d->kind == Ast::KindGetAccessor) {
+                if (auto sig = w.c->get_signature_from_declaration(d)) {
+                    if (auto rt = w.c->get_return_type_of_signature(sig))
+                        st_type_walk(w, rt, StTypeInspect::Shallow);
+                }
+            } else if (d->kind != Ast::KindSetAccessor) {
+                if (auto sig = w.c->get_signature_from_declaration(d)) {
+                    if (auto rt = w.c->get_return_type_of_signature(sig))
+                        st_type_walk(w, rt, StTypeInspect::Shallow);
+                }
+            }
+        }
+        return;
+    }
+}
+
 static void st_walk_surface(Checker::Checker* c, Ast::Node* n, int ceiling, Slice<StabilityDep>& out,
                             Collections::Set<Ast::Symbol*>& visited, Ast::Symbol* root, int depth);
 static void st_consider_symbol(Checker::Checker* c, Ast::Symbol* raw, int ceiling, Slice<StabilityDep>& out,
@@ -16123,6 +16850,7 @@ static void st_consider_symbol(Checker::Checker* c, Ast::Symbol* raw, int ceilin
     }
     for (auto d : sym->declarations()) {
         if (!d || d->kind == Ast::KindSourceFile) continue;
+        if (st_skip_overload_implementation(sym, d)) continue;
         st_walk_surface(c, d, ceiling, out, visited, root, depth + 1);
     }
 }
@@ -16297,6 +17025,13 @@ static void st_walk_surface(Checker::Checker* c, Ast::Node* n, int ceiling, Slic
             return;
         }
     }
+    if (n->kind == Ast::KindTypeQuery) {
+        if (auto t = c->get_type_from_type_node(n)) {
+            st_walk_typed_surface(c, t, st_type_node_is_shallow(n) ? StTypeInspect::Shallow : StTypeInspect::Expand,
+                                  ceiling, out, root);
+            return;
+        }
+    }
     if ((n->kind == Ast::KindTypeReference || n->kind == Ast::KindExpressionWithTypeArguments) &&
         st_in_heritage(n)) {
         auto base = st_heritage_base_symbol(c, n);
@@ -16309,12 +17044,36 @@ static void st_walk_surface(Checker::Checker* c, Ast::Node* n, int ceiling, Slic
     if (n->kind == Ast::KindTypeReference) {
         auto tr = n->as_type_reference_node();
         auto tn = tr->type_name;
+        Ast::Symbol* ref_sym = nullptr;
         if (tn && tn->kind == Ast::KindIdentifier) {
-            st_consider_symbol(c, c->get_symbol_at_location(tn), ceiling, out, visited, root, depth + 1);
+            ref_sym = c->get_symbol_at_location(tn);
         } else if (tn && tn->kind == Ast::KindQualifiedName) {
             auto qn = tn->as_qualified_name();
-            if (qn->right) st_consider_symbol(c, c->get_symbol_at_location(qn->right), ceiling, out, visited, root, depth + 1);
+            if (qn->right) ref_sym = c->get_symbol_at_location(qn->right);
         }
+        if (ref_sym) {
+            StTypeWalker w{};
+            w.c = c;
+            w.ceiling = ceiling;
+            w.out = &out;
+            w.root = root;
+            st_type_record_symbol_tag(w, ref_sym);
+        }
+        // The checker representation carries the resolved conditional branch,
+        // concrete member and shallow named-reference boundaries. Fall back to
+        // syntax only when the annotation has no represented type.
+        if (!st_in_heritage(n)) {
+            if (auto t = c->get_type_from_type_node(n)) {
+                st_walk_typed_surface(c, t, st_type_node_is_shallow(n) ? StTypeInspect::Shallow
+                                                                        : StTypeInspect::Expand,
+                                      ceiling, out, root);
+                if (tr->type_arguments)
+                    for (auto arg : tr->type_arguments->nodes)
+                        st_walk_surface(c, arg, ceiling, out, visited, root, depth + 1);
+                return;
+            }
+        }
+        if (ref_sym) st_consider_symbol(c, ref_sym, ceiling, out, visited, root, depth + 1);
         if (tr->type_arguments)
             for (auto arg : tr->type_arguments->nodes) st_walk_surface(c, arg, ceiling, out, visited, root, depth + 1);
         return;
@@ -16378,16 +17137,21 @@ static bool api_stability_export_forwards(Checker::Checker* c, Ast::Node* decl, 
     return false;
 }
 static int api_stability_ceiling(Checker::Checker* c, Ast::SourceFile* sf, Ast::Symbol* export_symbol) {
-    int ceiling = stability_level_of_tag(declared_stability_of_symbol(c, export_symbol).tag);
+    int declared = stability_level_of_tag(declared_stability_of_symbol(c, export_symbol).tag);
+    bool has_forwarding_tag = false;
+    int forwarded = 0;
     for (auto stmt : sf->statements->nodes) {
         if (!stmt || stmt->kind != Ast::KindExportDeclaration) continue;
         auto tag = declaration_stability_tag(sf, stmt);
         if (!tag.n) continue;
         if (!api_stability_export_forwards(c, stmt, export_symbol)) continue;
+        has_forwarding_tag = true;
         int lvl = stability_level_of_tag(tag);
-        if (lvl > ceiling) ceiling = lvl;
+        if (lvl > forwarded) forwarded = lvl;
     }
-    return ceiling;
+    // Explicit re-export tags replace the forwarded symbol's own tag as the
+    // ceiling; without one, named and star re-exports inherit that tag.
+    return has_forwarding_tag ? forwarded : declared;
 }
 static Ast::Node* st_reexport_location(Checker::Checker* c, Ast::SourceFile* sf, Ast::Symbol* export_symbol) {
     Ast::Node* fallback = nullptr;
@@ -16447,8 +17211,18 @@ static void rule_apiStabilityLeak(RuleContext& ctx) {
         } else {
             for (auto d : target->declarations()) {
                 if (!d || d->kind == Ast::KindSourceFile) continue;
+                if (st_skip_overload_implementation(target, d)) continue;
                 st_walk_surface(ctx.c, d, ceiling, deps, visited, target, 0);
             }
+        }
+        {
+            StTypeWalker w{};
+            w.c = ctx.c;
+            w.ceiling = ceiling;
+            w.out = &deps;
+            w.root = target;
+            Collections::Set<Ast::Symbol*> seen_modules{};
+            st_walk_inferred_symbol(w, target, 0, seen_modules);
         }
         for (auto& dep : deps) {
             Str msg = Str("`") + name + "` exposes `" + dep.name + "`, an " + sstr(stability_level_name(dep.level)) +
