@@ -6663,22 +6663,49 @@ static void rule_runOfExitToRunExit(RuleContext& ctx) {
         add_hit(ctx, call->expression, msg, 377123);
     }
 }
+static bool suspend_thunk_ends_in_fail(RuleContext& ctx, Ast::Node* thunk_arg) {
+    LazyFn lazy{};
+    if (!parse_lazy_fn(thunk_arg, LZ_THUNK, lazy)) return false;
+    if (lazy.node->type()) return false;
+    auto expr = skip_parens(lazy.expr);
+    if (!expr) return false;
+    if (expr->kind == Ast::KindCallExpression) {
+        auto inner = expr->as_call_expression();
+        if (is_effect_api2(ctx.c, inner->expression, "fail") && inner->arguments &&
+            len(inner->arguments->nodes) > 0 && inner->arguments->nodes[0]->kind != Ast::KindSpreadElement)
+            return true;
+    }
+    Ast::Node* subject = nullptr;
+    auto steps = flows_at(ctx.c, expr, subject);
+    if (len(steps) == 0) return false;
+    auto& last = steps[len(steps) - 1];
+    if (len(last.args) != 0) return false;
+    return is_effect_api2(ctx.c, last.callee, "fail");
+}
 static void rule_suspendFailToFailSync(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         auto call = node->as_call_expression();
-        if (!is_effect_api2(ctx.c, call->expression, "suspend")) continue;
-        if (!call->arguments || len(call->arguments->nodes) != 1) continue;
-        LazyFn lazy{};
-        if (!parse_lazy_fn(call->arguments->nodes[0], LZ_THUNK, lazy)) continue;
-        auto expr = skip_parens(lazy.expr);
-        if (!expr || expr->kind != Ast::KindCallExpression) continue;
-        auto inner = expr->as_call_expression();
-        if (!is_effect_api2(ctx.c, inner->expression, "fail")) continue;
-        add_hit(ctx, call->expression,
-                "`Effect.failSync` builds this error lazily directly instead of wrapping `Effect.fail` in "
-                "`Effect.suspend`. effect(suspendFailToFailSync)",
-                377163);
+        if (is_effect_api2(ctx.c, call->expression, "suspend") && call->arguments &&
+            len(call->arguments->nodes) == 1 && !(call->type_arguments && len(call->type_arguments->nodes) > 0)) {
+            if (suspend_thunk_ends_in_fail(ctx, call->arguments->nodes[0]))
+                add_hit(ctx, call->expression,
+                        "`Effect.failSync` builds this error lazily directly instead of wrapping `Effect.fail` in "
+                        "`Effect.suspend`. effect(suspendFailToFailSync)",
+                        377163);
+        }
+        Ast::Node* subject = nullptr;
+        auto steps = flows_at(ctx.c, node, subject);
+        if (len(steps) == 0) continue;
+        auto& st = steps[0];
+        if (len(st.args) != 0 || step_has_explicit_type_args(st)) continue;
+        if (!is_effect_api2(ctx.c, st.callee, "suspend")) continue;
+        if (subject == node) continue;
+        if (suspend_thunk_ends_in_fail(ctx, subject))
+            add_hit(ctx, st.callee,
+                    "`Effect.failSync` builds this error lazily directly instead of wrapping `Effect.fail` in "
+                    "`Effect.suspend`. effect(suspendFailToFailSync)",
+                    377163);
     }
 }
 static bool node_references_symbol(Checker::Checker* c, Ast::Node* node, Ast::Symbol* sym) {
