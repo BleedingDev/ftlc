@@ -789,8 +789,10 @@ static bool symbol_in_effect_package(Checker::Checker* c, Ast::Symbol* sym) {
 static bool is_effect_api(Checker::Checker* c, Ast::Node* node, Str api) {
     if (!node) return false;
     if (Ast::is_identifier(node)) {
-        if (node->text() != api) return false;
-        return symbol_in_effect_package(c, c->get_symbol_at_location(node));
+        auto sym = c->get_symbol_at_location(node);
+        sym = const_alias_target(c, alias_target_of(c, sym));
+        if (!sym || sym->name() != api) return false;
+        return symbol_in_effect_package(c, sym);
     }
     if (Ast::is_property_access_expression(node)) {
         auto pa = node->as_property_access_expression();
@@ -852,6 +854,7 @@ static bool has_explicit_promise_success_type_args(Checker::Checker* c, Ast::Nod
 static bool match_context_service_class(Checker::Checker* c, Ast::Node* cls, Ast::Node*& self_out, Ast::Node*& name_out, Ast::Node*& key_out);
 static bool is_effect_module_api(Checker::Checker* c, Ast::Node* node, const char* module, const char* api);
 static bool node_references_symbol(Checker::Checker* c, Ast::Node* node, Ast::Symbol* sym);
+static bool can_yield_effect_context(Checker::Checker* c, Ast::Node* node);
 static Ast::Symbol* shorthand_value_symbol(Checker::Checker* c, Ast::Node* shorthand);
 static bool fmif_is_identity_callback(Checker::Checker* c, Ast::Node* callback);
 static Ast::Node* object_literal_property_initializer(Ast::Node* node, const char* name);
@@ -1270,6 +1273,7 @@ static bool is_reference_to_global(Checker::Checker* c, Ast::Node* node, Str nam
     if (!g) return false;
     auto sym = c->get_symbol_at_location(node);
     if (!sym) return false;
+    sym = const_alias_target(c, alias_target_of(c, sym));
     return same_symbol(c, g, sym);
 }
 static bool is_global_member(Checker::Checker* c, Ast::Node* expr, Str global_name, Str member) {
@@ -1296,6 +1300,19 @@ static bool is_global_member(Checker::Checker* c, Ast::Node* expr, Str global_na
     auto actual = c->get_symbol_at_location(expr);
     if (!actual) return false;
     return same_symbol(c, prop, actual);
+}
+static bool is_global_member_identifier_alias(Checker::Checker* c, Ast::Node* expr, Str global_name, Str member) {
+    if (!expr || expr->kind != Ast::KindIdentifier) return false;
+    auto g = global_symbol(c, global_name);
+    if (!g) return false;
+    auto gt = c->get_type_of_symbol(g);
+    if (!gt) return false;
+    auto prop = c->get_property_of_type(gt, member);
+    if (!prop) return false;
+    auto actual = c->get_symbol_at_location(expr);
+    if (!actual) return false;
+    auto target = const_alias_target(c, alias_target_of(c, actual));
+    return same_symbol(c, prop, target);
 }
 static Str sstr(const char* p) { return Str(p, int(strlen(p))); }
 static Str cat3(Str a, Str b, Str c) {
@@ -1347,6 +1364,7 @@ static void rule_newPromise(RuleContext& ctx) {
         if (node->kind != Ast::KindNewExpression) continue;
         auto e = node->as_new_expression()->expression;
         auto sym = e ? ctx.c->get_symbol_at_location(e) : nullptr;
+        sym = const_alias_target(ctx.c, alias_target_of(ctx.c, sym));
         if (same_symbol(ctx.c, g, sym))
             add_hit(ctx, node,
                     "This code constructs `new Promise(...)`, prefer Effect APIs such as `Effect.async`, "
@@ -1360,9 +1378,10 @@ static void rule_abortControllerInEffect(RuleContext& ctx) {
     if (!g) return;
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindNewExpression) continue;
-        if (!in_effect_context(node)) continue;
+        if (!can_yield_effect_context(ctx.c, node)) continue;
         auto e = node->as_new_expression()->expression;
         auto sym = e ? ctx.c->get_symbol_at_location(e) : nullptr;
+        sym = const_alias_target(ctx.c, alias_target_of(ctx.c, sym));
         if (same_symbol(ctx.c, g, sym))
             add_hit(ctx, node,
                     "`AbortController` is manually constructed inside Effect code. Use `Effect.abortSignal` for "
@@ -1380,7 +1399,9 @@ static void run_global_console(RuleContext& ctx, bool in_effect) {
         if (in_effect_context(node) != in_effect) continue;
         auto call = node->as_call_expression();
         for (int i = 0; i < 6; ++i) {
-            if (!is_global_member(ctx.c, call->expression, "console", sstr(methods[i]))) continue;
+            if (!is_global_member(ctx.c, call->expression, "console", sstr(methods[i])) &&
+                !is_global_member_identifier_alias(ctx.c, call->expression, "console", sstr(methods[i])))
+                continue;
             Str m;
             if (in_effect)
                 m = "This Effect code uses `console." + sstr(methods[i]) +
@@ -1425,7 +1446,9 @@ static void run_crypto_random_uuid(RuleContext& ctx, bool in_effect) {
         if (node->kind != Ast::KindCallExpression) continue;
         if (in_effect_context(node) != in_effect) continue;
         auto call = node->as_call_expression();
-        if (!is_global_member(ctx.c, call->expression, "crypto", "randomUUID")) continue;
+        if (!is_global_member(ctx.c, call->expression, "crypto", "randomUUID") &&
+            !is_global_member_identifier_alias(ctx.c, call->expression, "crypto", "randomUUID"))
+            continue;
         add_hit(ctx, node,
                 sstr(in_effect ? "This Effect code uses `crypto.randomUUID()`, prefer `SecureRandom` from `effect/crypto` "
                             "instead. effect(cryptoRandomUUIDInEffect)" : "This code uses `crypto.randomUUID()`, prefer `SecureRandom` from `effect/crypto` instead. "
@@ -1439,13 +1462,12 @@ static void rule_cryptoRandomUUIDInEffect(RuleContext& ctx) { run_crypto_random_
 static void run_global_fetch(RuleContext& ctx, bool in_effect) {
     auto g = global_symbol(ctx.c, "fetch");
     if (!g) return;
-    Str pkg = "effect/http";
+    Str pkg = is_effect_v4(ctx.c) ? sstr("effect/http") : sstr("@effect/platform");
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         if (in_effect_context(node) != in_effect) continue;
         auto call = node->as_call_expression();
-        auto sym = call->expression ? ctx.c->get_symbol_at_location(call->expression) : nullptr;
-        if (!same_symbol(ctx.c, g, sym)) continue;
+        if (!is_reference_to_global(ctx.c, call->expression, sstr("fetch"))) continue;
         Str m = in_effect
                     ? "This Effect code calls the global `fetch` function, HTTP requests in Effect code are represented "
                       "through `HttpClient` from `" + pkg + "`. effect(globalFetchInEffect)"
@@ -1462,7 +1484,9 @@ static void run_global_random(RuleContext& ctx, bool in_effect) {
         if (node->kind != Ast::KindCallExpression) continue;
         if (in_effect_context(node) != in_effect) continue;
         auto call = node->as_call_expression();
-        if (!is_global_member(ctx.c, call->expression, "Math", "random")) continue;
+        if (!is_global_member(ctx.c, call->expression, "Math", "random") &&
+            !is_global_member_identifier_alias(ctx.c, call->expression, "Math", "random"))
+            continue;
         add_hit(ctx, node,
                 sstr(in_effect ? "This Effect code uses `Math.random()`, randomness is represented through the Effect "
                             "`Random` service. effect(globalRandomInEffect)" : "This code uses `Math.random()`, randomness is represented through the Effect `Random` "
@@ -1481,7 +1505,9 @@ static void run_global_date(RuleContext& ctx, bool in_effect) {
         if (in_effect_context(node) != in_effect) continue;
         if (node->kind == Ast::KindCallExpression) {
             auto call = node->as_call_expression();
-            if (!is_global_member(ctx.c, call->expression, "Date", "now")) continue;
+            if (!is_global_member(ctx.c, call->expression, "Date", "now") &&
+                !is_global_member_identifier_alias(ctx.c, call->expression, "Date", "now"))
+                continue;
             add_hit(ctx, node,
                     sstr(in_effect ? "This Effect code uses `Date.now()`, time access in Effect code is represented through "
                                 "`Clock` from Effect. effect(globalDateInEffect)" : "This code uses `Date.now()`, time access is represented through `Clock` from Effect. "
@@ -1490,6 +1516,7 @@ static void run_global_date(RuleContext& ctx, bool in_effect) {
         } else {
             auto e = node->as_new_expression()->expression;
             auto sym = e ? ctx.c->get_symbol_at_location(e) : nullptr;
+            sym = const_alias_target(ctx.c, alias_target_of(ctx.c, sym));
             if (!same_symbol(ctx.c, g, sym)) continue;
             add_hit(ctx, node,
                     sstr(in_effect ? "This Effect code constructs `new Date()`, date values in Effect code are represented "
@@ -1674,8 +1701,7 @@ static void rule_unnecessaryPipe(RuleContext& ctx) {
                     transformation_count = len(args);
                 }
             }
-        } else if (Ast::is_identifier(expr) && expr->text() == "pipe" &&
-                   is_effect_package_export(ctx.c, expr, "pipe")) {
+        } else if (Ast::is_identifier(expr) && is_effect_package_export(ctx.c, expr, "pipe")) {
             if (len(args) >= 1) {
                 is_pipe_call = true;
                 transformation_count = len(args) - 1;
@@ -1876,6 +1902,8 @@ static void rule_effectFnIife(RuleContext& ctx) {
             auto api_call = inner->expression->as_call_expression();
             api_callee = api_call->expression;
             if (api_call->arguments && len(api_call->arguments->nodes) > 0) trace_arg = api_call->arguments->nodes[0];
+        } else {
+            api_callee = inner->expression;
         }
         if (!api_callee) continue;
         bool is_fn = is_effect_api(ctx.c, api_callee, "fn");
@@ -2284,6 +2312,7 @@ static void rule_extendsNativeError(RuleContext& ctx) {
             if (!el || el->kind != Ast::KindExpressionWithTypeArguments) continue;
             auto expr = el->as_expression_with_type_arguments()->expression;
             auto sym = expr ? ctx.c->get_symbol_at_location(expr) : nullptr;
+            sym = const_alias_target(ctx.c, alias_target_of(ctx.c, sym));
             if (!same_symbol(ctx.c, err_symbol, sym)) continue;
             auto name = node->name();
             Ast::Node* name_node = name;
@@ -2370,6 +2399,26 @@ static void run_schema_sync(RuleContext& ctx, bool in_effect) {
 }
 static void rule_schemaSync(RuleContext& ctx) { run_schema_sync(ctx, false); }
 static void rule_schemaSyncInEffect(RuleContext& ctx) { run_schema_sync(ctx, true); }
+static Checker::Type* yieldable_error_type(Checker::Checker* c, Checker::Type* t) {
+    if (!t || (t->flags() & (Checker::TypeFlagsNever | Checker::TypeFlagsAny))) return nullptr;
+    for (auto f : c->files) {
+        if (!f) continue;
+        Str fn = f->file_name();
+        if (!Strings::contains(fn, "/node_modules/effect/")) continue;
+        auto mod = f->Ast::DeclarationBase::symbol;
+        if (!mod) continue;
+        auto exports = c->get_exports_of_module(mod);
+        if (!exports) continue;
+        auto cause = c->get_symbol(exports, sstr("Cause"), Ast::SymbolFlagsValue | Ast::SymbolFlagsType);
+        if (!cause) continue;
+        auto y = c->get_symbol(exports, sstr("YieldableError"), Ast::SymbolFlagsValue | Ast::SymbolFlagsType);
+        if (!y) continue;
+        y = const_alias_target(c, alias_target_of(c, y));
+        auto yt = c->get_declared_type_of_symbol(y);
+        if (yt && c->is_type_assignable_to(t, yt)) return t;
+    }
+    return nullptr;
+}
 static void rule_unnecessaryFailYieldableError(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindYieldExpression) continue;
@@ -2378,25 +2427,12 @@ static void rule_unnecessaryFailYieldableError(RuleContext& ctx) {
         auto expr = skip_parens(y->expression);
         if (!expr || expr->kind != Ast::KindCallExpression) continue;
         auto call = expr->as_call_expression();
-        if (!is_effect_api(ctx.c, call->expression, "fail")) continue;
-        if (len(expr->arguments()) != 1) continue;
-        Ast::Node* fn = nullptr;
-        for (auto cur = node; cur; cur = cur->parent) {
-            if (Ast::is_function_like(cur)) {
-                if (function_arg_of_effect_api(ctx.c, cur, nullptr)) fn = cur;
-                break;
-            }
-        }
-        if (!fn) continue;
+        if (!is_effect_module_api(ctx.c, call->expression, "Effect", "fail")) continue;
+        if (len(expr->arguments()) < 1) continue;
         auto arg = skip_parens(expr->arguments()[0]);
-        if (!arg || arg->kind != Ast::KindNewExpression) continue;
-        auto cls = class_declaration_of(ctx.c, arg->as_new_expression()->expression);
-        if (!cls) continue;
-        bool yieldable = class_extends_expression(ctx.c, cls, "TaggedError", "Data") ||
-                         class_extends_expression(ctx.c, cls, "TaggedError", "Schema") ||
-                         class_extends_expression(ctx.c, cls, "Error", "Data") ||
-                         class_extends_expression(ctx.c, cls, "TaggedClass", "Data");
-        if (!yieldable) continue;
+        if (!arg) continue;
+        auto arg_type = type_at_node(ctx.c, arg);
+        if (!yieldable_error_type(ctx.c, arg_type)) continue;
         add_hit(ctx, node,
                 "This `yield* Effect.fail(...)` passes a yieldable error value. `yield*` represents that value "
                 "directly without wrapping it in `Effect.fail`. effect(unnecessaryFailYieldableError)",
@@ -2414,8 +2450,12 @@ static void run_global_json(RuleContext& ctx, int mode) {
         if (node->kind != Ast::KindCallExpression) continue;
         auto call = node->as_call_expression();
         Str method{};
-        if (is_global_member(ctx.c, call->expression, "JSON", "parse")) method = "parse";
-        else if (is_global_member(ctx.c, call->expression, "JSON", "stringify")) method = "stringify";
+        if (is_global_member(ctx.c, call->expression, "JSON", "parse") ||
+            is_global_member_identifier_alias(ctx.c, call->expression, "JSON", "parse"))
+            method = "parse";
+        else if (is_global_member(ctx.c, call->expression, "JSON", "stringify") ||
+                 is_global_member_identifier_alias(ctx.c, call->expression, "JSON", "stringify"))
+            method = "stringify";
         else continue;
         bool in_effect = in_effect_context(node);
         Str m;
@@ -4119,74 +4159,6 @@ static void rule_multipleCatchTag(RuleContext& ctx) {
     }
 }
 
-// flatMapProvideServiceToProvideServiceEffect
-static bool callback_only_uses_param_at(Ast::Node* root, Ast::Symbol* param_sym, Ast::Node* skip,
-                                        Checker::Checker* c) {
-    bool ok = true;
-    bool saw_param = false;
-    walk(root, [&](Ast::Node* n) {
-        if (!ok || n->kind != Ast::KindIdentifier) return;
-        if (Ast::is_declaration_name_or_import_property_name(n)) return;
-        auto sym = c->get_symbol_at_location(n);
-        if (!sym || !param_sym || (!sym || !param_sym || !same_symbol(c, sym, param_sym))) return;
-        saw_param = true;
-        if (n != skip) ok = false;
-    });
-    return ok && saw_param;
-}
-static void rule_flatMapProvideServiceToProvideServiceEffect(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (auto& st : steps) {
-            bool flat = is_effect_api2(ctx.c, st.callee, "flatMap");
-            bool and_then = !flat && is_effect_api2(ctx.c, st.callee, "andThen");
-            if (!flat && !and_then) continue;
-            if (len(st.args) != 1) continue;
-            LazyFn cb{};
-            if (!parse_lazy_fn(st.args[0], LZ_ATMOST1 | LZ_ATLEAST1, cb)) continue;
-            auto p = cb.params[0];
-            auto pd = p->as_parameter_declaration();
-            if (!plain_parameter(p, nullptr, nullptr)) continue;
-            auto p_sym = ctx.c->get_symbol_at_location(pd->name());
-            if (!p_sym) continue;
-            auto returned = skip_parens(cb.expr);
-            if (!returned) continue;
-            // Returned expression must itself be a piping flow ending in provideService.
-            Ast::Node* inner_subject = nullptr;
-            auto inner_steps = flows_at(ctx.c, returned, inner_subject);
-            if (!len(inner_steps)) continue;
-            // Only consider the flow rooted at `returned`.
-            if (inner_subject == returned && len(inner_steps) > 0) {
-                // When returned is itself a call that was not recognized, flows_at returns empty.
-            }
-            Ast::Node* root_node = nullptr;
-            {
-                Slice<FlowStep> probe{};
-                collect_flow_steps(ctx.c, returned, probe, root_node, 0);
-                if (root_node == returned) continue;
-            }
-            auto& provide = inner_steps[len(inner_steps) - 1];
-            if (!is_effect_api2(ctx.c, provide.callee, "provideService") || len(provide.args) != 2) continue;
-            if (provide.call && provide.call->kind == Ast::KindCallExpression) {
-                auto pc = provide.call->as_call_expression();
-                if (pc->type_arguments && len(pc->type_arguments->nodes) > 0) continue;
-            }
-            auto implementation = skip_parens(provide.args[1]);
-            if (!implementation || implementation->kind != Ast::KindIdentifier) continue;
-            if (!same_symbol(ctx.c, p_sym, ctx.c->get_symbol_at_location(implementation))) continue;
-            if (!callback_only_uses_param_at(returned, p_sym, implementation, ctx.c)) continue;
-            Str msg = Str("`Effect.provideServiceEffect` provides this service from the acquiring effect directly "
-                          "instead of `Effect.") +
-                      (flat ? Str("flatMap") : Str("andThen")) +
-                      "` forwarding its parameter to `Effect.provideService`. "
-                      "effect(flatMapProvideServiceToProvideServiceEffect)";
-            add_hit(ctx, st.callee, msg, 377194);
-        }
-    }
-}
-
 // flatMapMapToZipWith
 static bool is_stable_expression_at(Checker::Checker* c, Ast::Node* expression, Ast::Node* location) {
     expression = skip_parens(expression);
@@ -4480,36 +4452,6 @@ static void rule_effectTryWithoutCatch(RuleContext& ctx) {
         }
     }
 }
-
-static void rule_catchToIgnore(RuleContext& ctx) {
-    if (!is_effect_v4(ctx.c)) return;
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (auto& st : steps) {
-            const char* catch_method = nullptr;
-            const char* ignore_method = nullptr;
-            if (is_effect_api2(ctx.c, st.callee, "catch")) {
-                catch_method = "catch";
-                ignore_method = "ignore";
-            } else if (is_effect_api2(ctx.c, st.callee, "catchCause")) {
-                catch_method = "catchCause";
-                ignore_method = "ignoreCause";
-            } else continue;
-            if (len(st.args) < 1) continue;
-            LazyFn lazy{};
-            if (!parse_lazy_fn(st.args[0], LZ_NONE, lazy)) continue;
-            if (!is_effect_void_reference(ctx.c, lazy.expr)) continue;
-            Str msg = Str("`Effect.") + sstr(ignore_method) +
-                      "` expresses ignored failure more directly than `Effect." + sstr(catch_method) +
-                      "` returning `Effect.void`. effect(catchToIgnore)";
-            add_hit(ctx, st.callee, msg, 377099);
-        }
-    }
-}
-
-
 
 static void rule_flatMapIgnoredParamToAndThen(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
@@ -4930,6 +4872,13 @@ static bool is_native_method_reference(Checker::Checker* c, Ast::Node* node, con
     if (!native_member_access_parts(node, name, receiver) || !name || name->text() != sstr(method)) return false;
     if (skip_parens(receiver) && skip_parens(receiver)->kind == Ast::KindSuperKeyword) return false;
     auto sym = native_member_symbol(c, node, name, receiver);
+    for (int depth = 0; sym && depth < 32; ++depth) {
+        sym = alias_target_of(c, sym);
+        if (!sym || !(sym->check_flags() & Ast::CheckFlagsMapped)) break;
+        auto links = c->mapped_symbol_links.get(c, sym);
+        if (!links || !links->synthetic_origin || links->synthetic_origin == sym) break;
+        sym = links->synthetic_origin;
+    }
     return sym && sym->name() == sstr(method) && is_default_library_symbol(c, sym) &&
            native_symbol_has_owner(sym, owner_kind);
 }
@@ -5311,21 +5260,14 @@ static void rule_yieldInCallArgument(RuleContext& ctx) {
         if (node->kind != Ast::KindYieldExpression) continue;
         auto y = node->as_yield_expression();
         if (!y->asterisk_token || !y->expression) continue;
-        // Only inside an Effect generator.
-        bool in_gen = false;
-        for (auto cur = node; cur; cur = cur->parent) {
-            if (!Ast::is_function_like(cur)) continue;
-            if (function_arg_of_effect_api(ctx.c, cur, nullptr)) in_gen = true;
-            break;
-        }
-        if (!in_gen) continue;
+        if (!can_yield_effect_context(ctx.c, node)) continue;
         Ast::Node* p = node->parent;
         while (p && Ast::is_parenthesized_expression(p)) p = p->parent;
-        if (!p || p->kind != Ast::KindCallExpression) continue;
-        auto call = p->as_call_expression();
+        if (!p || (p->kind != Ast::KindCallExpression && p->kind != Ast::KindNewExpression)) continue;
         bool is_arg = false;
-        if (call->arguments) {
-            for (auto a : call->arguments->nodes)
+        auto arguments = p->arguments();
+        if (len(arguments)) {
+            for (auto a : arguments)
                 if (a == node || skip_parens(a) == node) is_arg = true;
         }
         if (!is_arg) continue;
@@ -5377,30 +5319,62 @@ static void rule_effectInFailure(RuleContext& ctx) {
     }
 }
 
+static void effect_in_void_check(RuleContext& ctx, Ast::Node* diag_node, Checker::Type* expected_t,
+                                 Ast::Node* real_node) {
+    if (!diag_node || !expected_t || !real_node) return;
+    auto real_t = type_at_node(ctx.c, real_node);
+    EffectParts real_effect{};
+    if (!real_t || !effect_type(ctx.c, real_t, real_effect)) return;
+    if (expected_t == real_t) return;
+    EffectParts expected_effect{};
+    if (!effect_type(ctx.c, expected_t, expected_effect)) return;
+    if (!expected_effect.a || !(expected_effect.a->flags() & Checker::TypeFlagsVoid)) return;
+    Checker::Type* found = nullptr;
+    for (auto member : union_members(real_effect.a)) {
+        EffectParts sub{};
+        if (strict_effect_type(ctx.c, member, sub)) {
+            found = member;
+            break;
+        }
+    }
+    if (!found) return;
+    Str msg = Str("There is a nested '") + ctx.c->type_to_string(found) +
+              "' in the 'void' success channel, beware that this could lead to nested Effect<Effect<...>> that "
+              "won't be executed. effect(effectInVoidSuccess)";
+    add_hit(ctx, diag_node, msg, 377020);
+}
 static void rule_effectInVoidSuccess(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindVariableDeclaration) continue;
-        auto vd = node->as_variable_declaration();
-        if (!vd->type || !vd->initializer) continue;
-        auto expected_t = ctx.c->get_type_from_type_node(vd->type);
-        auto real_t = ctx.c->get_type_of_expression(vd->initializer);
-        EffectParts expected{}, real{};
-        if (!expected_t || !real_t || !effect_type(ctx.c, expected_t, expected) ||
-            !effect_type(ctx.c, real_t, real) || expected_t == real_t)
-            continue;
-        if (!expected.a || !(expected.a->flags() & Checker::TypeFlagsVoid)) continue;
-        Slice<Checker::Type*> members = (real.a->flags() & Checker::TypeFlagsUnion) ? real.a->types()
-                                                                                  : slice_of<Checker::Type*>(real.a);
-        Checker::Type* found = nullptr;
-        for (auto mem : members) {
-            EffectParts sub{};
-            if (strict_effect_type(ctx.c, mem, sub)) { found = mem; break; }
+        if (node->kind == Ast::KindVariableDeclaration) {
+            auto vd = node->as_variable_declaration();
+            if (!vd->initializer || !vd->name_) continue;
+            auto expected_t = type_at_node(ctx.c, vd->name_);
+            effect_in_void_check(ctx, vd->name_, expected_t, vd->initializer);
+        } else if (node->kind == Ast::KindReturnStatement) {
+            auto r = node->as_return_statement();
+            if (!r->expression) continue;
+            Ast::Node* fn = nullptr;
+            for (auto cur = node->parent; cur; cur = cur->parent)
+                if (Ast::is_function_like(cur)) {
+                    fn = cur;
+                    break;
+                }
+            if (!fn) continue;
+            auto sig = ctx.c->get_signature_from_declaration(fn);
+            auto expected_t = sig ? ctx.c->get_return_type_of_signature(sig) : nullptr;
+            effect_in_void_check(ctx, node, expected_t, r->expression);
+        } else if (node->kind == Ast::KindArrowFunction) {
+            auto body = node->body();
+            if (!body || body->kind == Ast::KindBlock) continue;
+            Checker::Type* expected_t = nullptr;
+            if (len(node->type_parameters()) > 0) {
+                auto sig = ctx.c->get_signature_from_declaration(node);
+                expected_t = sig ? ctx.c->get_return_type_of_signature(sig) : nullptr;
+            } else {
+                expected_t = ctx.c->get_contextual_type(body, Checker::ContextFlagsNone);
+            }
+            effect_in_void_check(ctx, body, expected_t, body);
         }
-        if (!found) continue;
-        Str msg = Str("There is a nested '") + ctx.c->type_to_string(found) +
-                  "' in the 'void' success channel, beware that this could lead to nested Effect<Effect<...>> that "
-                  "won't be executed. effect(effectInVoidSuccess)";
-        add_hit(ctx, vd->name(), msg, 377020);
     }
 }
 
@@ -5688,12 +5662,26 @@ static void rule_emptySchemaStructInTool(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         auto call = node->as_call_expression();
-        if (!is_effect_module_api(ctx.c, call->expression, "Schema", "Struct")) continue;
-        if (!call->arguments || len(call->arguments->nodes) != 1) continue;
-        auto arg = skip_parens(call->arguments->nodes[0]);
-        if (!arg || arg->kind != Ast::KindObjectLiteralExpression) continue;
-        auto obj = arg->as_object_literal_expression();
-        if (obj->properties && len(obj->properties->nodes) != 0) continue;
+        bool matched = false;
+        if (is_effect_module_api(ctx.c, call->expression, "Schema", "Struct")) {
+            if (!call->arguments || len(call->arguments->nodes) != 1) continue;
+            auto arg = skip_parens(call->arguments->nodes[0]);
+            if (!arg || arg->kind != Ast::KindObjectLiteralExpression) continue;
+            auto obj = arg->as_object_literal_expression();
+            if (obj->properties && len(obj->properties->nodes) != 0) continue;
+            matched = true;
+        } else if (is_effect_pipe_namespace_export(ctx.c, call->expression) &&
+                   call->arguments && len(call->arguments->nodes) == 2) {
+            auto subject = skip_parens(call->arguments->nodes[0]);
+            auto step = skip_parens(call->arguments->nodes[1]);
+            if (!subject || subject->kind != Ast::KindObjectLiteralExpression) continue;
+            auto obj = subject->as_object_literal_expression();
+            if (obj->properties && len(obj->properties->nodes) != 0) continue;
+            if (!step || step->kind == Ast::KindCallExpression) continue;
+            if (!is_effect_module_api(ctx.c, step, "Schema", "Struct")) continue;
+            matched = true;
+        }
+        if (!matched) continue;
         // parameters property of Tool.make / Tool.dynamic options object.
         auto prop = node->parent;
         if (!prop || prop->kind != Ast::KindPropertyAssignment) continue;
@@ -5802,42 +5790,84 @@ static bool object_has_property_assignment(Ast::Node* node, Str name, Ast::Node*
 }
 static void rule_acquireReleaseDisposable(RuleContext& ctx) {
     if (!is_effect_v4(ctx.c)) return;
+    auto sym_disposable =
+        ctx.c->resolve_name(nullptr, sstr("Disposable"), Ast::SymbolFlagsType, nullptr, false, false);
+    auto sym_async_disposable =
+        ctx.c->resolve_name(nullptr, sstr("AsyncDisposable"), Ast::SymbolFlagsType, nullptr, false, false);
+    Slice<Checker::Type*> disposable_members{};
+    if (sym_disposable) disposable_members.push(ctx.c->get_declared_type_of_symbol(sym_disposable));
+    if (sym_async_disposable) disposable_members.push(ctx.c->get_declared_type_of_symbol(sym_async_disposable));
+    if (len(disposable_members) == 0) return;
+    Checker::Type* disposable = disposable_members[0];
+    if (len(disposable_members) > 1) disposable = ctx.c->get_union_type(disposable_members);
+    auto global_symbol = global_symbol(ctx.c, "Symbol");
+    if (!disposable || !global_symbol) return;
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         auto call = node->as_call_expression();
-        if (!is_effect_api2(ctx.c, call->expression, "acquireRelease")) continue;
+        if (call->question_dot_token) continue;
         if (!call->arguments || len(call->arguments->nodes) != 2) continue;
-        auto acq_t = ctx.c->get_type_of_expression(call->arguments->nodes[0]);
-        EffectParts acq_parts{};
-        if (!acq_t || !effect_type(ctx.c, acq_t, acq_parts) || !acq_parts.a) continue;
-        bool disposable = false;
-        static const char* disposable_names[] = {"Disposable", "AsyncDisposable"};
-        for (auto dn : disposable_names) {
-            auto ds = ctx.c->resolve_name(nullptr, sstr(dn), Ast::SymbolFlagsType, nullptr, false, false);
-            if (!ds) continue;
-            auto dt = ctx.c->get_declared_type_of_symbol(ds);
-            if (dt && ctx.c->is_type_assignable_to(acq_parts.a, dt)) { disposable = true; break; }
-        }
-        if (!disposable) continue;
-        LazyFn finalizer{};
-        if (!parse_lazy_fn(call->arguments->nodes[1], LZ_ATMOST1 | LZ_ATLEAST1, finalizer)) continue;
-        bool disposes = false;
-        walk(finalizer.expr, [&](Ast::Node* n) {
-            if (disposes) return;
-            if (n->kind == Ast::KindElementAccessExpression) {
-                auto ea = n->as_element_access_expression();
-                auto arg = ea->argument_expression ? skip_parens(ea->argument_expression) : nullptr;
-                if (arg && arg->kind == Ast::KindPropertyAccessExpression) {
-                    auto pa = arg->as_property_access_expression();
-                    if (pa->name() && (pa->name()->text() == "asyncDispose" || pa->name()->text() == "dispose"))
-                        disposes = true;
-                }
-            } else if (n->kind == Ast::KindPropertyAccessExpression) {
-                auto pa = n->as_property_access_expression();
-                if (pa->name() && pa->name()->text() == "dispose") disposes = true;
+        if (call->arguments->nodes[0]->kind == Ast::KindSpreadElement ||
+            call->arguments->nodes[1]->kind == Ast::KindSpreadElement)
+            continue;
+        if (!is_effect_module_api(ctx.c, call->expression, "Effect", "acquireRelease")) continue;
+        EffectParts result_parts{};
+        if (!strict_effect_type(ctx.c, type_at_node(ctx.c, node), result_parts) || !result_parts.a) continue;
+        bool definitely_disposable = true;
+        for (auto member : union_members(result_parts.a)) {
+            if (!member || (member->flags() & (Checker::TypeFlagsAnyOrUnknown | Checker::TypeFlagsNever))) {
+                definitely_disposable = false;
+                break;
             }
-        });
-        if (!disposes) continue;
+        }
+        if (!definitely_disposable || !ctx.c->is_type_assignable_to(result_parts.a, disposable)) continue;
+        LazyFn finalizer{};
+        if (!parse_lazy_fn(call->arguments->nodes[1], LZ_ATLEAST1, finalizer)) continue;
+        if (len(finalizer.params) > 2) continue;
+        auto param0 = finalizer.params[0];
+        auto pd0 = param0 && param0->kind == Ast::KindParameter ? param0->as_parameter_declaration() : nullptr;
+        if (!pd0 || !plain_parameter(param0, nullptr, nullptr) || pd0->question_token) continue;
+        if (len(finalizer.params) == 2) {
+            auto param1 = finalizer.params[1];
+            auto pd1 = param1 && param1->kind == Ast::KindParameter ? param1->as_parameter_declaration() : nullptr;
+            if (!pd1 || !plain_parameter(param1, nullptr, nullptr) || pd1->question_token) continue;
+        }
+        auto resource_symbol = ctx.c->get_symbol_at_location(pd0->name());
+        if (!resource_symbol) continue;
+        auto expression = skip_parens(finalizer.expr);
+        if (!expression || expression->kind != Ast::KindCallExpression) continue;
+        auto wrapper = expression->as_call_expression();
+        if (wrapper->question_dot_token || !wrapper->arguments || len(wrapper->arguments->nodes) != 1) continue;
+        if (wrapper->arguments->nodes[0]->kind == Ast::KindSpreadElement) continue;
+        const char* wrapper_name = nullptr;
+        if (is_effect_module_api(ctx.c, wrapper->expression, "Effect", "sync")) wrapper_name = "sync";
+        else if (is_effect_module_api(ctx.c, wrapper->expression, "Effect", "promise")) wrapper_name = "promise";
+        else continue;
+        LazyFn thunk{};
+        int thunk_flags = LZ_THUNK | (wrapper_name[0] == 'p' ? LZ_ALLOW_ASYNC : 0);
+        if (!parse_lazy_fn(wrapper->arguments->nodes[0], thunk_flags, thunk)) continue;
+        auto disposal = skip_parens(thunk.expr);
+        if (!disposal || disposal->kind != Ast::KindCallExpression) continue;
+        auto dc = disposal->as_call_expression();
+        if (dc->question_dot_token) continue;
+        if (dc->type_arguments && len(dc->type_arguments->nodes) > 0) continue;
+        if (dc->arguments && len(dc->arguments->nodes) > 0) continue;
+        if (!dc->expression || dc->expression->kind != Ast::KindElementAccessExpression) continue;
+        auto element = dc->expression->as_element_access_expression();
+        if (element->question_dot_token) continue;
+        auto key = skip_parens(element->argument_expression);
+        if (!key || key->kind != Ast::KindPropertyAccessExpression) continue;
+        auto access = key->as_property_access_expression();
+        if (access->question_dot_token || !access->name()) continue;
+        auto actual_resource = ctx.c->get_symbol_at_location(skip_parens(element->expression));
+        if (!actual_resource || !same_symbol(ctx.c, actual_resource, resource_symbol)) continue;
+        auto access_symbol = ctx.c->get_symbol_at_location(access->expression);
+        access_symbol = const_alias_target(ctx.c, alias_target_of(ctx.c, access_symbol));
+        if (!same_symbol(ctx.c, access_symbol, global_symbol)) continue;
+        Str protocol = access->name()->text();
+        bool ok = (protocol == "dispose" && wrapper_name[0] == 's') ||
+                  (protocol == "asyncDispose" && wrapper_name[0] == 'p');
+        if (!ok) continue;
         add_hit(ctx, call->expression,
                 "`Effect.acquireDisposable` expresses this disposable resource acquisition more directly than "
                 "`Effect.acquireRelease` with a manual disposal finalizer. effect(acquireReleaseDisposable)",
@@ -6147,46 +6177,36 @@ static bool function_uses_own_bindings(Checker::Checker* c, Ast::Node* fn, Ast::
         auto nsym = c->get_symbol_at_location(fn->name());
         if (nsym && node_references_symbol(c, root, nsym)) return true;
     }
-    auto fn_name = fn->name() ? fn->name()->text() : Str{};
     Ast::Symbol* args_sym = c->arguments_symbol;
-    auto visit = [&](auto&& self, Ast::Node* n) -> bool {
-        if (!n) return false;
-        if (n != fn && (n->kind == Ast::KindFunctionExpression || n->kind == Ast::KindFunctionDeclaration))
-            return false;
-        if (n != fn && (n->kind == Ast::KindClassExpression || n->kind == Ast::KindClassDeclaration)) {
-            for (auto h : Ast::get_heritage_elements(n, Ast::KindExtendsKeyword))
-                if (self(self, h)) return true;
-            for (auto m : n->members()) {
-                if (!m) continue;
-                auto name = m->name();
-                if (name && name->kind == Ast::KindComputedPropertyName && self(self, name)) return true;
-                auto mods = m->modifiers();
-                if (mods)
-                    for (auto mod : mods->nodes)
-                        if (mod && mod->kind == Ast::KindDecorator && self(self, mod)) return true;
-            }
-            return false;
+    bool found = false;
+    walk(root, [&](Ast::Node* n) {
+        if (found) return;
+        if (n->kind == Ast::KindThisKeyword || n->kind == Ast::KindSuperKeyword) {
+            if (Ast::get_this_container(n, false, false) == fn) found = true;
+            return;
         }
-        if (n->kind == Ast::KindThisKeyword || n->kind == Ast::KindSuperKeyword) return true;
-        if (n->kind == Ast::KindShorthandPropertyAssignment && fn_name.n && n->name() &&
-            n->name()->text() == fn_name)
-            return true;
         if (n->kind == Ast::KindMetaProperty) {
-            auto mp = n->as_meta_property();
-            if (mp->keyword_token == Ast::KindNewKeyword) return true;
+            if (n->as_meta_property()->keyword_token == Ast::KindNewKeyword &&
+                Ast::get_new_target_container(n) == fn)
+                found = true;
+            return;
+        }
+        if (n->kind == Ast::KindShorthandPropertyAssignment) {
+            auto value_sym = shorthand_value_symbol(c, n);
+            if (value_sym && args_sym && same_symbol(c, value_sym, args_sym) &&
+                Ast::get_this_container(n, false, false) == fn)
+                found = true;
+            return;
         }
         if (n->kind == Ast::KindIdentifier && args_sym) {
+            if (n->parent && n->parent->kind == Ast::KindShorthandPropertyAssignment && n->parent->name() == n)
+                return;
             auto s = c->get_symbol_at_location(n);
-            if (s && same_symbol(c, s, args_sym)) return true;
+            if (s && same_symbol(c, s, args_sym) && Ast::get_this_container(n, false, false) == fn)
+                found = true;
         }
-        bool found = false;
-        n->for_each_child([&](Ast::Node* child) -> bool {
-            if (self(self, child)) { found = true; return true; }
-            return false;
-        });
-        return found;
-    };
-    return visit(visit, root);
+    });
+    return found;
 }
 static void rule_manualMetricTapToTrack(RuleContext& ctx) {
     if (!is_effect_v4(ctx.c)) return;
@@ -6566,22 +6586,6 @@ static void rule_nestedEffectGenYield(RuleContext& ctx) {
                 "This `yield*` is applied to a nested `Effect.gen(...)` that can be inlined in the parent Effect "
                 "generator context. effect(nestedEffectGenYield)",
                 377083);
-    }
-}
-static void rule_multipleEffectProvide(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (int i = 0; i + 1 < len(steps); ++i) {
-            if (!is_effect_api2(ctx.c, steps[i].callee, "provide")) continue;
-            if (!is_effect_api2(ctx.c, steps[i + 1].callee, "provide")) continue;
-            add_hit(ctx, steps[i].callee,
-                    "This expression chains multiple `Effect.provide` calls. Providing Layers in multiple calls in "
-                    "a chain can break service lifecycle behavior compared with a single combined provide with "
-                    "merged layers. effect(multipleEffectProvide)",
-                    377033);
-        }
     }
 }
 static bool tuple_has_variable_element(Checker::Type* t) {
@@ -7332,82 +7336,157 @@ static void rule_strictBooleanExpressions(RuleContext& ctx) {
     }
 }
 static void rule_unknownInEffectCatch(RuleContext& ctx) {
+    static const char* apis[] = {"tryPromise", "try", "tryMap", "tryMapPromise"};
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         auto call = node->as_call_expression();
-        bool is_try = is_effect_api2(ctx.c, call->expression, "tryPromise");
-        bool is_try2 = !is_try && is_effect_api2(ctx.c, call->expression, "try");
-        if (!is_try && !is_try2) continue;
-        if (!call->arguments || len(call->arguments->nodes) < 1) continue;
-        auto arg = skip_parens(call->arguments->nodes[0]);
-        if (!arg || arg->kind != Ast::KindObjectLiteralExpression) continue;
-        Ast::Node* catch_init = nullptr;
-        if (!object_has_property_assignment(arg, "catch", catch_init)) continue;
-        auto cb = skip_parens(catch_init);
-        auto ps = plain_param_symbol_at(ctx.c, cb);
-        if (!ps) continue;
-        auto expr = fn_body_expr(cb);
-        if (!expr || !is_param_identifier(ctx.c, expr, ps)) continue;
-        const char* api = is_try ? "tryPromise" : "try";
-        add_hit(ctx, call->expression,
-                Str("The `catch` callback in `Effect.") + sstr(api) +
-                    "` returns `unknown`, so the Effect error type stays "
-                    "untyped. A specific typed error preserves error-channel information, for example by narrowing the "
-                    "value or wrapping it in `Data.TaggedError`. effect(unknownInEffectCatch)",
-                377021);
+        bool is_api = false;
+        for (auto api : apis)
+            if (is_effect_module_api(ctx.c, call->expression, "Effect", api)) {
+                is_api = true;
+                break;
+            }
+        if (!is_api) continue;
+        auto sig = ctx.c->get_resolved_signature(node, nullptr, Checker::CheckModeNormal);
+        if (!sig || !len(sig->parameters)) continue;
+        auto param_type = ctx.c->get_type_of_symbol(sig->parameters[0]);
+        if (!param_type) continue;
+        for (auto object_type : union_members(param_type)) {
+            auto catch_symbol = ctx.c->get_property_of_type(object_type, sstr("catch"));
+            if (!catch_symbol) continue;
+            auto catch_type = ctx.c->get_type_of_symbol(catch_symbol);
+            if (!catch_type) continue;
+            auto signatures = ctx.c->get_signatures_of_type(catch_type, Checker::SignatureKindCall);
+            if (!len(signatures)) continue;
+            auto return_type = ctx.c->get_return_type_of_signature(signatures[0]);
+            if (!return_type ||
+                !(return_type->flags() & (Checker::TypeFlagsUnknown | Checker::TypeFlagsAny)))
+                continue;
+            Str callee_text =
+                ctx.sf->text().sub(error_start(ctx.sf, call->expression), error_end(ctx.sf, call->expression));
+            Strings::Builder b;
+            b.write_string(sstr("The `catch` callback in `"));
+            b.write_string(callee_text);
+            b.write_string(sstr("` returns `unknown`, so the Effect error type stays untyped. A specific typed "
+                                "error preserves error-channel information, for example by narrowing the value or "
+                                "wrapping it in `Data.TaggedError`. effect(unknownInEffectCatch)"));
+            add_hit(ctx, call->expression, copy_str(b.view()), 377021);
+            break;
+        }
     }
+}
+static bool can_yield_effect_context(Checker::Checker* c, Ast::Node* node) {
+    for (auto cur = node; cur; cur = cur->parent) {
+        if (Ast::is_function_like(cur)) return function_arg_of_effect_api(c, cur, nullptr);
+    }
+    return false;
 }
 static void rule_forLoopPushToForEach(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindForOfStatement) continue;
         auto loop = node->as_for_in_or_of_statement();
-        // Must be inside an Effect.gen generator.
-        if (!in_effect_context(node)) continue;
-        if (!loop->initializer || !loop->statement) continue;
-        // Body is a block with one expression statement calling acc.push(yield* effect).
-        auto body = skip_parens(loop->statement);
+        if (loop->await_modifier) continue;
+        if (!loop->initializer || loop->initializer->kind != Ast::KindVariableDeclarationList) continue;
+        auto list = loop->initializer->as_variable_declaration_list();
+        if (!Ast::is_var_const(loop->initializer)) continue;
+        if (!list->declarations || len(list->declarations->nodes) != 1) continue;
+        auto binding_decl = list->declarations->nodes[0];
+        if (!binding_decl || binding_decl->kind != Ast::KindVariableDeclaration) continue;
+        auto binding = binding_decl->as_variable_declaration();
+        if (!binding->name_ || binding->initializer) continue;
+        if (!loop->expression || !loop->statement) continue;
         Ast::Node* push_expr = nullptr;
-        if (body && body->kind == Ast::KindBlock) {
+        auto body = loop->statement;
+        if (body->kind == Ast::KindBlock) {
             auto stmts = body->as_block()->statements;
             if (!stmts || len(stmts->nodes) != 1) continue;
             if (stmts->nodes[0]->kind != Ast::KindExpressionStatement) continue;
             push_expr = stmts->nodes[0]->as_expression_statement()->expression;
-        } else if (body && body->kind == Ast::KindExpressionStatement) {
+        } else if (body->kind == Ast::KindExpressionStatement) {
             push_expr = body->as_expression_statement()->expression;
-        } else continue;
+        } else {
+            continue;
+        }
         if (!push_expr || push_expr->kind != Ast::KindCallExpression) continue;
+        if (Ast::is_optional_chain(push_expr)) continue;
         auto push_call = push_expr->as_call_expression();
         if (!push_call->expression || push_call->expression->kind != Ast::KindPropertyAccessExpression) continue;
         auto pa = push_call->expression->as_property_access_expression();
         if (!pa->name() || pa->name()->text() != "push" || !pa->expression ||
             pa->expression->kind != Ast::KindIdentifier)
             continue;
+        if (Ast::is_optional_chain(push_call->expression)) continue;
         if (!push_call->arguments || len(push_call->arguments->nodes) != 1) continue;
         auto y = skip_parens(push_call->arguments->nodes[0]);
         if (!y || y->kind != Ast::KindYieldExpression) continue;
         auto ye = y->as_yield_expression();
         if (!ye->asterisk_token || !ye->expression) continue;
-        // Previous statement in enclosing block is `const acc = []`.
+        auto receiver = pa->expression;
         auto loop_parent = loop->parent;
         if (!loop_parent || loop_parent->kind != Ast::KindBlock) continue;
         auto stmts = loop_parent->as_block()->statements;
         if (!stmts) continue;
         int idx = -1;
         for (int i = 0; i < len(stmts->nodes); ++i)
-            if (stmts->nodes[i] == node) { idx = i; break; }
+            if (stmts->nodes[i] == node) {
+                idx = i;
+                break;
+            }
         if (idx <= 0) continue;
-        auto prev = stmts->nodes[idx - 1];
-        if (!prev || prev->kind != Ast::KindVariableStatement) continue;
-        auto vstmt = prev->as_variable_statement();
-        auto decls = vstmt->declaration_list ? vstmt->declaration_list->as_variable_declaration_list()->declarations
-                                             : nullptr;
-        if (!decls || len(decls->nodes) != 1) continue;
-        auto vd = decls->nodes[0]->as_variable_declaration();
-        if (!vd->name_ || !vd->initializer || vd->name_->text() != pa->expression->text()) continue;
-        auto init = skip_parens(vd->initializer);
-        if (!init || init->kind != Ast::KindArrayLiteralExpression) continue;
-        auto arr = init->as_array_literal_expression();
-        if (arr->elements && len(arr->elements->nodes) != 0) continue;
+        Slice<Ast::Node*> between{};
+        Ast::Node* declaration_stmt = nullptr;
+        Ast::VariableDeclaration* accumulator = nullptr;
+        for (int i = idx - 1; i >= 0; --i) {
+            auto statement = stmts->nodes[i];
+            if (!statement || statement->kind != Ast::KindVariableStatement) break;
+            auto vstmt = statement->as_variable_statement();
+            auto dl = vstmt->declaration_list ? vstmt->declaration_list->as_variable_declaration_list() : nullptr;
+            if (!dl || !dl->declarations) break;
+            Ast::VariableDeclaration* matched = nullptr;
+            for (auto dnode : dl->declarations->nodes) {
+                if (!dnode || dnode->kind != Ast::KindVariableDeclaration) continue;
+                auto vd = dnode->as_variable_declaration();
+                if (vd->name_ && vd->name_->kind == Ast::KindIdentifier &&
+                    vd->name_->text() == receiver->text()) {
+                    matched = vd;
+                    break;
+                }
+            }
+            if (!matched) {
+                between.push(statement);
+                continue;
+            }
+            if (len(dl->declarations->nodes) != 1 || !Ast::is_var_const(vstmt->declaration_list) ||
+                !matched->initializer ||
+                matched->initializer->kind != Ast::KindArrayLiteralExpression)
+                break;
+            auto arr = matched->initializer->as_array_literal_expression();
+            if (arr->elements && len(arr->elements->nodes) != 0) break;
+            declaration_stmt = statement;
+            accumulator = matched;
+            break;
+        }
+        if (!declaration_stmt || !accumulator) continue;
+        if (!can_yield_effect_context(ctx.c, node)) continue;
+        auto accumulator_symbol = ctx.c->get_symbol_at_location(accumulator->name());
+        if (!accumulator_symbol) continue;
+        if (!same_symbol(ctx.c, ctx.c->get_symbol_at_location(receiver), accumulator_symbol)) continue;
+        if (node_references_symbol(ctx.c, loop->expression, accumulator_symbol)) continue;
+        if (node_references_symbol(ctx.c, binding->name_, accumulator_symbol)) continue;
+        if (node_references_symbol(ctx.c, ye->expression, accumulator_symbol)) continue;
+        bool captured = false;
+        for (auto statement : between)
+            if (node_references_symbol(ctx.c, statement, accumulator_symbol)) {
+                captured = true;
+                break;
+            }
+        if (captured) continue;
+        EffectParts yielded_parts{};
+        auto yielded_type = type_at_node(ctx.c, skip_parens(ye->expression));
+        if (!effect_type(ctx.c, yielded_type, yielded_parts)) continue;
+        auto receiver_type = type_at_node(ctx.c, receiver);
+        if (!receiver_type) continue;
+        if (!ctx.c->get_element_type_of_array_type(receiver_type)) continue;
         add_hit(ctx, node,
                 "`Effect.forEach` expresses this for-of loop that pushes yielded results into an accumulator more "
                 "directly, and makes ordering and concurrency explicit. effect(forLoopPushToForEach)",
@@ -10541,6 +10620,224 @@ static Slice<PFlow> pflow_build_flows(Checker::Checker* c, Ast::SourceFile* sf) 
     Slices::sort_func(result, [](const PFlow& a, const PFlow& b) { return a.node->pos() < b.node->pos(); });
     for (auto d : owned) delete d.get();
     return result;
+}
+
+static void rule_multipleEffectProvide(RuleContext& ctx) {
+    bool is_v4 = is_effect_v4(ctx.c);
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        Slice<Ast::Node*> chunk{};
+        auto finalize = [&]() {
+            if (len(chunk) >= 2) {
+                add_hit(ctx, chunk[0],
+                        "This expression chains multiple `Effect.provide` calls. Providing Layers in multiple "
+                        "calls in a chain can break service lifecycle behavior compared with a single combined "
+                        "provide with merged layers. effect(multipleEffectProvide)",
+                        377033);
+            }
+            chunk = {};
+        };
+        for (auto& step : flow.steps) {
+            if (len(step.args) == 0) {
+                finalize();
+                continue;
+            }
+            if (!is_effect_module_api(ctx.c, step.callee, "Effect", "provide")) {
+                finalize();
+                continue;
+            }
+            bool local = false;
+            if (is_v4 && len(step.args) > 1) {
+                auto options = step.args[1];
+                if (options && options->kind == Ast::KindObjectLiteralExpression) {
+                    auto obj = options->as_object_literal_expression();
+                    if (obj->properties)
+                        for (auto prop : obj->properties->nodes) {
+                            if (!prop || prop->kind != Ast::KindPropertyAssignment) continue;
+                            auto pa = prop->as_property_assignment();
+                            auto name = pa->name();
+                            if (name && name->kind == Ast::KindIdentifier && name->text() == "local" &&
+                                pa->initializer && pa->initializer->kind == Ast::KindTrueKeyword) {
+                                local = true;
+                                break;
+                            }
+                        }
+                }
+            }
+            if (local) {
+                finalize();
+                continue;
+            }
+            auto arg = step.args[0];
+            LayerParts layer{};
+            if (!arg || !layer_type(ctx.c, type_at_node(ctx.c, arg), layer)) {
+                finalize();
+                continue;
+            }
+            if (!step.call) {
+                finalize();
+                continue;
+            }
+            chunk.push(step.call);
+        }
+        finalize();
+    }
+}
+
+static void rule_catchToIgnore(RuleContext& ctx) {
+    if (!is_effect_v4(ctx.c)) return;
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (auto& st : flow.steps) {
+            if (len(st.args) < 1) continue;
+            const char* catch_method = nullptr;
+            const char* ignore_method = nullptr;
+            if (is_effect_module_api(ctx.c, st.callee, "Effect", "catch")) {
+                catch_method = "catch";
+                ignore_method = "ignore";
+            } else if (is_effect_module_api(ctx.c, st.callee, "Effect", "catchCause")) {
+                catch_method = "catchCause";
+                ignore_method = "ignoreCause";
+            } else {
+                continue;
+            }
+            LazyFn lazy{};
+            if (!parse_lazy_fn(st.args[0], LZ_NONE, lazy)) continue;
+            if (!is_effect_void_reference(ctx.c, lazy.expr)) continue;
+            EffectParts parts{};
+            if (!strict_effect_type(ctx.c, pflow_step_out_type(ctx.c, st), parts)) continue;
+            if (!type_is_void_like(parts.a)) continue;
+            Str msg = Str("`Effect.") + sstr(ignore_method) +
+                      "` expresses ignored failure more directly than `Effect." + sstr(catch_method) +
+                      "` returning `Effect.void`. effect(catchToIgnore)";
+            add_hit(ctx, st.callee, msg, 377099);
+        }
+    }
+}
+
+static Checker::Type* pflow_transformation_input_type(Checker::Checker* c, PFlow& flow, int index) {
+    if (index < 0 || index >= len(flow.steps)) return nullptr;
+    if (index == 0) return flow.subject_type ? flow.subject_type : type_at_node(c, flow.subject);
+    return pflow_step_out_type(c, flow.steps[index - 1]);
+}
+static bool pflow_joined_strict_effect_channels(Checker::Checker* c, Checker::Type* t, EffectParts& out) {
+    if (!t) return false;
+    if (!(t->flags() & Checker::TypeFlagsUnion)) return strict_effect_type(c, t, out);
+    Slice<Checker::Type*> a{};
+    Slice<Checker::Type*> e{};
+    Slice<Checker::Type*> r{};
+    for (auto m : t->types()) {
+        EffectParts p{};
+        if (!strict_effect_type(c, m, p)) return false;
+        a.push(p.a);
+        e.push(p.e);
+        r.push(p.r);
+    }
+    out = EffectParts{c->get_union_type(a), c->get_union_type(e), c->get_union_type(r)};
+    return true;
+}
+static bool pflow_references_symbol_other_than(Checker::Checker* c, Ast::Node* root, Ast::Symbol* sym,
+                                               Ast::Node* skip) {
+    if (!root || !sym) return false;
+    bool found = false;
+    walk(root, [&](Ast::Node* n) {
+        if (found) return;
+        if (n->kind == Ast::KindShorthandPropertyAssignment) {
+            auto value_sym = shorthand_value_symbol(c, n);
+            if (value_sym && same_symbol(c, value_sym, sym) && n != skip) found = true;
+            return;
+        }
+        if (n->kind == Ast::KindIdentifier) {
+            if (n->parent && n->parent->kind == Ast::KindShorthandPropertyAssignment && n->parent->name() == n)
+                return;
+            auto s = c->get_symbol_at_location(n);
+            if (s && same_symbol(c, s, sym) && n != skip) found = true;
+        }
+    });
+    return found;
+}
+static bool flat_map_provide_service_service_at(Checker::Checker* c, Ast::Node* key, ServiceParts& out) {
+    auto t = type_at_node(c, key);
+    if (!t) return false;
+    if (service_type(c, t, out)) return true;
+    return context_tag(c, t, out);
+}
+static bool pflow_step_has_type_arguments(PFlowStep& st);
+static bool flat_map_provide_service_step_matches_result(Checker::Checker* c, PFlowStep& step,
+                                                         PFlowStep& provide, EffectParts& acquired) {
+    if (pflow_step_has_type_arguments(provide)) return false;
+    EffectParts step_ch{};
+    EffectParts provide_ch{};
+    if (!pflow_joined_strict_effect_channels(c, pflow_step_out_type(c, step), step_ch)) return false;
+    if (!pflow_joined_strict_effect_channels(c, pflow_step_out_type(c, provide), provide_ch)) return false;
+    if (!c->is_type_identical_to(step_ch.a, provide_ch.a)) return false;
+    Slice<Checker::Type*> errors{};
+    errors.push(acquired.e);
+    errors.push(provide_ch.e);
+    if (!c->is_type_identical_to(step_ch.e, c->get_union_type(errors))) return false;
+    Slice<Checker::Type*> requirements{};
+    requirements.push(acquired.r);
+    requirements.push(provide_ch.r);
+    return c->is_type_identical_to(step_ch.r, c->get_union_type(requirements));
+}
+static void rule_flatMapProvideServiceToProvideServiceEffect(RuleContext& ctx) {
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        int n = len(flow.steps);
+        for (int i = 0; i < n; ++i) {
+            auto& st = flow.steps[i];
+            if (st.callee && (st.callee->flags & Ast::NodeFlagsOptionalChain)) continue;
+            bool flat = is_effect_module_api(ctx.c, st.callee, "Effect", "flatMap");
+            bool and_then = !flat && is_effect_module_api(ctx.c, st.callee, "Effect", "andThen");
+            if (!flat && !and_then) continue;
+            if (len(st.args) != 1) continue;
+            LazyFn cb{};
+            if (!parse_lazy_fn(st.args[0], LZ_ATMOST1 | LZ_ATLEAST1, cb)) continue;
+            auto p = cb.params[0];
+            if (!plain_parameter(p, nullptr, nullptr)) continue;
+            auto pd = p->as_parameter_declaration();
+            auto p_sym = ctx.c->get_symbol_at_location(pd->name());
+            if (!p_sym) continue;
+            auto returned = skip_parens(cb.expr);
+            if (!returned) continue;
+            PFlow* inner = nullptr;
+            for (auto& f : flows)
+                if (f.node == returned) {
+                    inner = &f;
+                    break;
+                }
+            if (!inner || len(inner->steps) == 0) continue;
+            int last = len(inner->steps) - 1;
+            auto& provide = inner->steps[last];
+            if (provide.callee && (provide.callee->flags & Ast::NodeFlagsOptionalChain)) continue;
+            if (len(provide.args) != 2) continue;
+            if (!is_effect_module_api(ctx.c, provide.callee, "Effect", "provideService")) continue;
+            auto implementation = skip_parens(provide.args[1]);
+            if (!implementation || implementation->kind != Ast::KindIdentifier) continue;
+            if (!same_symbol(ctx.c, p_sym, ctx.c->get_symbol_at_location(implementation))) continue;
+            if (pflow_references_symbol_other_than(ctx.c, returned, p_sym, implementation)) continue;
+            if (function_uses_own_bindings(ctx.c, cb.node, returned)) continue;
+            EffectParts acquired{};
+            if (!pflow_joined_strict_effect_channels(
+                    ctx.c, pflow_transformation_input_type(ctx.c, flow, i), acquired))
+                continue;
+            EffectParts provided_input{};
+            if (!pflow_joined_strict_effect_channels(
+                    ctx.c, pflow_transformation_input_type(ctx.c, *inner, last), provided_input))
+                continue;
+            (void)provided_input;
+            ServiceParts svc{};
+            if (!flat_map_provide_service_service_at(ctx.c, provide.args[0], svc)) continue;
+            if (!ctx.c->is_type_assignable_to(acquired.a, svc.shape)) continue;
+            if (!flat_map_provide_service_step_matches_result(ctx.c, st, provide, acquired)) continue;
+            Str msg = Str("`Effect.provideServiceEffect` provides this service from the acquiring effect directly "
+                          "instead of `Effect.") +
+                      (flat ? Str("flatMap") : Str("andThen")) +
+                      "` forwarding its parameter to `Effect.provideService`. "
+                      "effect(flatMapProvideServiceToProvideServiceEffect)";
+            add_hit(ctx, st.callee, msg, 377194);
+        }
+    }
 }
 
 static bool timeout_step_has_explicit_type_args(PFlowStep& st) {
