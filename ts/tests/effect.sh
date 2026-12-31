@@ -111,6 +111,77 @@ sed 's/"diagnostics":true/"diagnostics":false/' base.json > next.json
 mv next.json base.json
 compare --noEmit
 test ! -s got
+# Multi-project --build with project references: an ordinary TS error must
+# fail the build, while nonblocking Effect suggestions alone must not. Run
+# with --checkers 2 so findings are produced by concurrent typed-file checks.
+mkdir -p refs/lib/src refs/app/src
+cat > refs/lib/tsconfig.json <<'JSON'
+{
+  "compilerOptions": {
+    "composite": true, "declaration": true, "emitDeclarationOnly": true, "incremental": true,
+    "module": "preserve", "strict": true, "skipLibCheck": true, "types": [],
+    "outDir": "../../refbuild/declarations/lib",
+    "tsBuildInfoFile": "../../refbuild/lib.tsbuildinfo",
+    "plugins": [{"name": "@effect/language-service", "diagnostics": true,
+      "includeSuggestionsInTsc": true, "ignoreEffectSuggestionsInTscExitCode": true,
+      "diagnosticSeverity": {"floatingEffect": "suggestion"}}]
+  },
+  "include": ["src"]
+}
+JSON
+cat > refs/app/tsconfig.json <<'JSON'
+{
+  "compilerOptions": {
+    "composite": true, "declaration": true, "emitDeclarationOnly": true, "incremental": true,
+    "module": "preserve", "strict": true, "skipLibCheck": true, "types": [],
+    "outDir": "../../refbuild/declarations/app",
+    "tsBuildInfoFile": "../../refbuild/app.tsbuildinfo",
+    "plugins": [{"name": "@effect/language-service", "diagnostics": true,
+      "includeSuggestionsInTsc": true, "ignoreEffectSuggestionsInTscExitCode": true,
+      "diagnosticSeverity": {"floatingEffect": "suggestion"}}]
+  },
+  "include": ["src"],
+  "references": [{"path": "../lib"}]
+}
+JSON
+echo '{"files":[],"references":[{"path":"lib"},{"path":"app"}]}' > refs/tsconfig.json
+cat > refs/lib/src/index.ts <<'TS'
+import { Effect } from "effect";
+Effect.succeed(42);
+export const answer = 42;
+TS
+cat > refs/app/src/index.ts <<'TS'
+import { answer } from "../../lib/src/index.js";
+export const doubled = answer * 2;
+TS
+compare_refs() {
+    rm -rf refbuild
+    rm -f refs/lib/*.ftl.tsbuildinfo refs/app/*.ftl.tsbuildinfo refs/*.ftl.tsbuildinfo
+    ref_status=0; ftl_status=0
+    "$ref" --build refs/tsconfig.json --incremental --builders 1 --checkers 2 --pretty false > want || ref_status=$?
+    rm -rf refbuild
+    rm -f refs/lib/*.ftl.tsbuildinfo refs/app/*.ftl.tsbuildinfo refs/*.ftl.tsbuildinfo
+    "$ftl" --build refs/tsconfig.json --incremental --builders 1 --checkers 2 --pretty false > got || ftl_status=$?
+    diff -u want got
+    test "$ref_status" = "$ftl_status"
+}
+compare_refs
+test "$ftl_status" = 0
+grep -q 'suggestion TS377001:' got
+test -s refbuild/declarations/lib/src/index.d.ts
+test -s refbuild/declarations/app/src/index.d.ts
+# An unchanged repeat uses the build cache and keeps the same result.
+compare_refs
+test "$ftl_status" = 0
+grep -q 'suggestion TS377001:' got
+cat > refs/app/src/index.ts <<'TS'
+import { answer } from "../../lib/src/index.js";
+export const doubled: number = answer + "nope";
+TS
+compare_refs
+test "$ftl_status" != 0
+grep -q 'suggestion TS377001:' got
+grep -q 'error TS2322:' got
 # No plugin: no provider is needed.
 cp "$ftl" ./alone
 echo '{"extends":"./base.json","compilerOptions":{"plugins":[]},"files":["test.ts"]}' > plain.json
