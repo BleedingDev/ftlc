@@ -3417,6 +3417,30 @@ static Slice<FlowStep> flows_at(Checker::Checker* c, Ast::Node* node, Ast::Node*
     collect_flow_steps(c, node, steps, subject, 0);
     return steps;
 }
+static bool node_mentions_step(Ast::Node* node, const char* const* names, int count, int depth = 0) {
+    if (!node || depth > 24) return false;
+    if (node->kind == Ast::KindIdentifier) {
+        Str t = node->text();
+        for (int i = 0; i < count; ++i)
+            if (t == sstr(names[i])) return true;
+    } else if (node->kind == Ast::KindPropertyAccessExpression) {
+        auto pa = node->as_property_access_expression();
+        if (pa->name()) {
+            Str t = pa->name()->text();
+            for (int i = 0; i < count; ++i)
+                if (t == sstr(names[i])) return true;
+        }
+    }
+    bool found = false;
+    node->for_each_child([&](Ast::Node* ch) -> bool {
+        if (node_mentions_step(ch, names, count, depth + 1)) {
+            found = true;
+            return true;
+        }
+        return false;
+    });
+    return found;
+}
 static bool explicit_promise_success_api(Checker::Checker* c, Ast::Node* callee) {
     callee = skip_parens(callee);
     if (callee && callee->kind == Ast::KindCallExpression)
@@ -3516,6 +3540,8 @@ static void rule_preferSucceedSomeOrNone(RuleContext& ctx) {
             else if (is_option_some_call_node(ctx.c, arg)) prefer_succeed_report(ctx, call->expression, "succeedSome");
         }
         // Pipe flows: Option.none().pipe(Effect.succeed), pipe(1, Option.some, Effect.succeed), ...
+        static const char* const flow_names[] = {"pipe", "succeed"};
+        if (!node_mentions_step(node, flow_names, 2)) continue;
         Ast::Node* subject = nullptr;
         auto steps = flows_at(ctx.c, node, subject);
         for (int k = 0; k < len(steps); ++k) {
@@ -6051,6 +6077,8 @@ static void rule_lazyPromiseInEffectSync(RuleContext& ctx) {
             if (!t) t = ctx.c->get_type_of_expression(arg);
             if (thunk_type_returns_promise(ctx.c, t)) report(arg);
         }
+        static const char* const flow_names[] = {"pipe", "sync"};
+        if (!node_mentions_step(node, flow_names, 2)) continue;
         Ast::Node* subject = nullptr;
         auto steps = flows_at(ctx.c, node, subject);
         for (int i = 0; i < len(steps); ++i) {
@@ -6215,6 +6243,8 @@ static bool is_void_expression_node(Ast::Node* n) {
 static void rule_mapConstToAs(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
+        static const char* const flow_names[] = {"pipe", "map"};
+        if (!node_mentions_step(node, flow_names, 2)) continue;
         Ast::Node* subject = nullptr;
         auto steps = flows_at(ctx.c, node, subject);
         for (auto& st : steps) {
@@ -6860,6 +6890,8 @@ static void rule_suspendFailToFailSync(RuleContext& ctx) {
                         "`Effect.suspend`. effect(suspendFailToFailSync)",
                         377163);
         }
+        static const char* const flow_names[] = {"pipe", "suspend"};
+        if (!node_mentions_step(node, flow_names, 2)) continue;
         Ast::Node* subject = nullptr;
         auto steps = flows_at(ctx.c, node, subject);
         if (len(steps) == 0) continue;
@@ -8221,6 +8253,9 @@ static void rule_noStaticLayerOnService(RuleContext& ctx) {
 }
 static bool is_effect_v4(Checker::Checker* c) {
     if (!c) return false;
+    static thread_local Checker::Checker* cached_checker = nullptr;
+    static thread_local bool cached_value = false;
+    if (c == cached_checker) return cached_value;
     bool saw_v4 = false;
     bool saw_v3_root = false;
     for (auto f : c->files) {
@@ -8232,7 +8267,9 @@ static bool is_effect_v4(Checker::Checker* c) {
             saw_v3_root = true;
         if (Strings::contains(f->text(), "~effect/Effect")) saw_v4 = true;
     }
-    return saw_v4 && !saw_v3_root;
+    cached_checker = c;
+    cached_value = saw_v4 && !saw_v3_root;
+    return cached_value;
 }
 static bool is_effect_module_expression(Checker::Checker* c, Ast::Node* node) {
     if (!node) return false;
@@ -9305,21 +9342,32 @@ static void rule_preferTypedSchemaDecoder(RuleContext& ctx) {
     }
 }
 
+static bool path_ends_with_module_ext(Str fn, Str module, const char* ext) {
+    int le = int(strlen(ext));
+    int need = 1 + module.n + le;
+    if (fn.n < need) return false;
+    int at = fn.n - need;
+    return fn.p[at] == '/' && memcmp(fn.p + at + 1, module.p, usize(module.n)) == 0 &&
+           memcmp(fn.p + at + 1 + module.n, ext, usize(le)) == 0;
+}
 static bool is_effect_module_file(Ast::SourceFile* f, Str module) {
     if (!f) return false;
     Str fn = f->file_name();
     if (!Strings::contains(fn, "/node_modules/effect/")) return false;
     static const char* exts[] = {".d.ts", ".d.mts", ".d.cts", ".ts", ".mts", ".cts"};
-    for (auto e : exts) {
-        if (Strings::has_suffix(fn, Str("/") + module + sstr(e))) return true;
-    }
+    for (auto e : exts)
+        if (path_ends_with_module_ext(fn, module, e)) return true;
     return false;
 }
 static Ast::Symbol* const_alias_target(Checker::Checker* c, Ast::Symbol* sym) {
-    Collections::Set<Ast::Symbol*> seen{};
+    Ast::Symbol* seen[32];
+    int nseen = 0;
     while (sym) {
-        if (seen.has(sym)) break;
-        seen.add(sym);
+        bool dup = false;
+        for (int i = 0; i < nseen; ++i)
+            if (seen[i] == sym) { dup = true; break; }
+        if (dup) break;
+        if (nseen < 32) seen[nseen++] = sym;
         auto decl = sym->value_declaration();
         if (!decl || decl->kind != Ast::KindVariableDeclaration || !decl->parent ||
             decl->parent->kind != Ast::KindVariableDeclarationList || !(decl->parent->flags & Ast::NodeFlagsConst))
