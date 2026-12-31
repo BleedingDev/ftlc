@@ -64,6 +64,11 @@ struct DirectiveSet {
     Slice<Directive*> sections{};
     HashMap<int, bool> used = make_map<int, bool>();
 };
+struct KeyPattern {
+    Str target{};
+    Str pattern{};
+    Slice<Str> skip_leading_path{};
+};
 struct Override {
     Slice<Str> include{};
     Slice<Str> exclude{};
@@ -82,6 +87,12 @@ struct Override {
     bool follow_reexports{};
     bool has_effect_fn{};
     Slice<Str> effect_fn{};
+    bool has_key_patterns{};
+    Slice<KeyPattern> key_patterns{};
+    bool has_extended_key_detection{};
+    bool extended_key_detection{};
+    bool has_pipeable_min_arg_count{};
+    int pipeable_min_arg_count{};
 };
 struct Options {
     bool present{};
@@ -99,6 +110,9 @@ struct Options {
     Slice<Str> barrel_packages{};
     bool follow_reexports{};
     Slice<Str> effect_fn{};
+    Slice<KeyPattern> key_patterns{};
+    bool extended_key_detection{};
+    int pipeable_min_arg_count{2};
 };
 
 static bool glob_segment_matches(Str pattern, Str text) {
@@ -165,6 +179,27 @@ static Slice<Str> json_string_list(Any v) {
     if (ok) {
         for (auto item : arr)
             if (item.is<Str>()) out.push(as<Str>(item));
+    }
+    return out;
+}
+static Slice<KeyPattern> parse_key_patterns(Any value) {
+    Slice<KeyPattern> out{};
+    auto [arr, ok] = as_ok<Slice<Any>>(value);
+    if (!ok) return out;
+    for (auto item : arr) {
+        auto m = as<TsOptions::JsonMap*>(item);
+        if (!m) continue;
+        KeyPattern kp;
+        kp.target = Str("service", 7);
+        kp.pattern = Str("default", 7);
+        Slice<Str> def{};
+        def.push(Str("src/", 4));
+        kp.skip_leading_path = def;
+        if (auto v = m->get_or_zero("target"); v.is<Str>()) kp.target = as<Str>(v);
+        if (auto v = m->get_or_zero("pattern"); v.is<Str>()) kp.pattern = as<Str>(v);
+        auto sv = m->get_or_zero("skipLeadingPath");
+        if (sv != nullptr) kp.skip_leading_path = json_string_list(sv);
+        out.push(kp);
     }
     return out;
 }
@@ -242,6 +277,9 @@ static Options effective_options(Options& o, Str file_name, Str base_dir) {
         if (ov.has_barrel_packages) eff.barrel_packages = normalize_package_list(ov.barrel_packages);
         if (ov.has_top_level_named_reexports) eff.follow_reexports = ov.follow_reexports;
         if (ov.has_effect_fn) eff.effect_fn = ov.effect_fn;
+        if (ov.has_key_patterns) eff.key_patterns = ov.key_patterns;
+        if (ov.has_extended_key_detection) eff.extended_key_detection = ov.extended_key_detection;
+        if (ov.has_pipeable_min_arg_count) eff.pipeable_min_arg_count = ov.pipeable_min_arg_count;
     }
     return any ? eff : o;
 }
@@ -427,6 +465,11 @@ struct Options ParseOptions(TsOptions::ParsedCommandLine* cmd) {
             if (auto v = fields->get_or_zero("topLevelNamedReexports"); v.is<Str>())
                 o.follow_reexports = Strings::to_lower(Strings::trim_space(as<Str>(v))) == "follow";
             o.effect_fn = json_string_list(fields->get_or_zero("effectFn"));
+            if (auto v = fields->get_or_zero("keyPatterns"); v != nullptr) o.key_patterns = parse_key_patterns(v);
+            if (auto v = fields->get_or_zero("extendedKeyDetection"); v.is<bool>())
+                o.extended_key_detection = as<bool>(v);
+            if (auto v = fields->get_or_zero("pipeableMinArgCount"); v.is<double>())
+                o.pipeable_min_arg_count = int(as<double>(v));
             if (!len(o.effect_fn)) {
                 Slice<Str> d{};
                 d.push(Str("span"));
@@ -455,6 +498,18 @@ struct Options ParseOptions(TsOptions::ParsedCommandLine* cmd) {
                         read_list("namespaceImportPackages", ov.has_namespace_packages, ov.namespace_packages);
                         read_list("barrelImportPackages", ov.has_barrel_packages, ov.barrel_packages);
                         read_list("effectFn", ov.has_effect_fn, ov.effect_fn);
+                        if (auto kv = opts2->get_or_zero("keyPatterns"); kv != nullptr) {
+                            ov.has_key_patterns = true;
+                            ov.key_patterns = parse_key_patterns(kv);
+                        }
+                        if (auto ev = opts2->get_or_zero("extendedKeyDetection"); ev.is<bool>()) {
+                            ov.has_extended_key_detection = true;
+                            ov.extended_key_detection = as<bool>(ev);
+                        }
+                        if (auto pv = opts2->get_or_zero("pipeableMinArgCount"); pv.is<double>()) {
+                            ov.has_pipeable_min_arg_count = true;
+                            ov.pipeable_min_arg_count = int(as<double>(pv));
+                        }
                         auto rv = opts2->get_or_zero("topLevelNamedReexports");
                         if (rv != nullptr && rv.is<Str>()) {
                             ov.has_top_level_named_reexports = true;
@@ -8722,44 +8777,142 @@ static Str key_root_directory(Compiler::Program* prog, Ast::SourceFile* sf) {
         return TsPath::get_directory_path(prog->options()->config_file_path.as_string());
     return prog->common_source_directory().as_string();
 }
-static bool match_service_class_key(Checker::Checker* c, Ast::Node* cls, Ast::Node*& key_out, Str& class_name_out) {
+static bool extends_heritage_calls(Checker::Checker* c, Ast::Node* cls) {
+    return len(Ast::get_heritage_elements(cls, Ast::KindExtendsKeyword)) > 0;
+}
+static bool match_context_tag_key(Checker::Checker* c, Ast::Node* cls, Ast::Node*& key_out, Str& class_name_out) {
     auto name = cls ? cls->name() : nullptr;
     if (!name) return false;
-    class_name_out = name->text();
-    auto elems = Ast::get_heritage_elements(cls, Ast::KindExtendsKeyword);
-    for (auto el : elems) {
+    for (auto el : Ast::get_heritage_elements(cls, Ast::KindExtendsKeyword)) {
+        if (!el || el->kind != Ast::KindExpressionWithTypeArguments) continue;
+        auto ewa = el->as_expression_with_type_arguments();
+        if (!ewa->expression || ewa->expression->kind != Ast::KindCallExpression) continue;
+        auto outer = ewa->expression->as_call_expression();
+        if (!outer->type_arguments || len(outer->type_arguments->nodes) == 0) continue;
+        if (!outer->expression || outer->expression->kind != Ast::KindCallExpression) continue;
+        auto inner = outer->expression->as_call_expression();
+        if (!is_effect_module_api(c, inner->expression, "Context", "Tag")) continue;
+        key_out = nullptr;
+        if (inner->arguments && len(inner->arguments->nodes) && Ast::is_string_literal(inner->arguments->nodes[0]))
+            key_out = inner->arguments->nodes[0];
+        class_name_out = name->text();
+        return true;
+    }
+    return false;
+}
+static bool match_data_tagged_key(Checker::Checker* c, Ast::Node* cls, const char* member, Ast::Node*& key_out,
+                                  Str& class_name_out) {
+    auto name = cls ? cls->name() : nullptr;
+    if (!name) return false;
+    for (auto el : Ast::get_heritage_elements(cls, Ast::KindExtendsKeyword)) {
+        if (!el || el->kind != Ast::KindExpressionWithTypeArguments) continue;
+        auto ewa = el->as_expression_with_type_arguments();
+        if (!ewa->expression || ewa->expression->kind != Ast::KindCallExpression) continue;
+        auto call = ewa->expression->as_call_expression();
+        if (!is_effect_module_api(c, call->expression, "Data", member)) continue;
+        key_out = nullptr;
+        if (call->arguments && len(call->arguments->nodes) && Ast::is_string_literal(call->arguments->nodes[0]))
+            key_out = call->arguments->nodes[0];
+        class_name_out = name->text();
+        return true;
+    }
+    return false;
+}
+static bool match_schema_tagged_key(Checker::Checker* c, Ast::Node* cls, const char* member, Ast::Node*& key_out,
+                                    Str& class_name_out) {
+    auto name = cls ? cls->name() : nullptr;
+    if (!name) return false;
+    for (auto el : Ast::get_heritage_elements(cls, Ast::KindExtendsKeyword)) {
         if (!el || el->kind != Ast::KindExpressionWithTypeArguments) continue;
         auto ewa = el->as_expression_with_type_arguments();
         if (!ewa->expression || ewa->expression->kind != Ast::KindCallExpression) continue;
         auto outer = ewa->expression->as_call_expression();
         if (!outer->expression || outer->expression->kind != Ast::KindCallExpression) continue;
         auto inner = outer->expression->as_call_expression();
-        if (!inner->type_arguments || !len(inner->type_arguments->nodes)) continue;
-        bool service = is_effect_module_api(c, inner->expression, "Context", "Service") ||
-                       is_effect_module_api(c, inner->expression, "Context", "Tag") ||
-                       is_effect_module_api(c, inner->expression, "Effect", "Service") ||
-                       is_effect_module_api(c, inner->expression, "Effect", "Tag");
-        if (!service) continue;
+        if (!inner->type_arguments || len(inner->type_arguments->nodes) == 0) continue;
+        if (!is_effect_module_api(c, inner->expression, "Schema", member)) continue;
         key_out = nullptr;
         if (outer->arguments && len(outer->arguments->nodes) && Ast::is_string_literal(outer->arguments->nodes[0]))
             key_out = outer->arguments->nodes[0];
+        class_name_out = name->text();
         return true;
     }
     return false;
 }
-static void rule_deterministicKeys(RuleContext& ctx) {
-    Compiler::Program* prog = ctx.c->program;
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindClassDeclaration || !node->name()) continue;
-        Ast::Node* key_node = nullptr;
-        Str class_name{};
-        if (!match_service_class_key(ctx.c, node, key_node, class_name)) continue;
-        if (!key_node) continue;
-        // Default key pattern for services.
-        Str file_name = ctx.sf->file_name();
-        Str pkg = package_name_for(prog, ctx.sf);
-        Str root = key_root_directory(prog, ctx.sf);
-        if (!root.n) continue;
+static bool match_custom_identifier_key(Checker::Checker* c, Ast::Node* cls, Ast::Node*& key_out,
+                                        Str& class_name_out) {
+    auto name = cls ? cls->name() : nullptr;
+    if (!name) return false;
+    auto clauses = Ast::get_heritage_elements(cls, Ast::KindExtendsKeyword);
+    Slice<Ast::Node*> queue{};
+    for (auto el : clauses) queue.push(el);
+    for (int qi = 0; qi < len(queue); ++qi) {
+        auto current = queue[qi];
+        if (!current) continue;
+        if (current->kind == Ast::KindCallExpression) {
+            auto call = current->as_call_expression();
+            auto sig = c->get_resolved_signature(current, nullptr, Checker::CheckModeNormal);
+            if (sig && call->arguments) {
+                auto args = call->arguments->nodes;
+                auto params = sig->parameters;
+                for (int i = 0; i < len(args); ++i) {
+                    if (!args[i] || !Ast::is_string_literal(args[i])) continue;
+                    if (i >= len(params)) continue;
+                    auto param = params[i];
+                    if (!param) continue;
+                    for (auto decl : param->declarations()) {
+                        if (!decl) continue;
+                        auto param_sf = Ast::get_source_file_of_node(decl);
+                        if (!param_sf) continue;
+                        Str dt = param_sf->text().sub(decl->pos(), decl->end());
+                        if (Strings::contains(Strings::to_lower(dt), "@effect-identifier")) {
+                            key_out = args[i];
+                            class_name_out = name->text();
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        current->for_each_child([&](Ast::Node* child) -> bool {
+            queue.push(child);
+            return false;
+        });
+    }
+    return false;
+}
+static uint32_t imul32(uint32_t a, uint32_t b) {
+    return uint32_t(uint64_t(a) * uint64_t(b));
+}
+static Str cyrb53_key(Str text) {
+    uint32_t h1 = 0xdeadbeefu, h2 = 0x41c6ce57u;
+    for (int i = 0; i < text.n; ++i) {
+        uint32_t ch = (unsigned char)text[i];
+        h1 = imul32(h1 ^ ch, 2654435761u);
+        h2 = imul32(h2 ^ ch, 1597334677u);
+    }
+    h1 = imul32(h1 ^ (h1 >> 16), 2246822507u);
+    h1 ^= imul32(h2 ^ (h2 >> 13), 3266489909u);
+    h2 = imul32(h2 ^ (h2 >> 16), 2246822507u);
+    h2 ^= imul32(h1 ^ (h1 >> 13), 3266489909u);
+    char buf[24];
+    int n = snprintf(buf, sizeof(buf), "%08x%08x", h2, h1);
+    return copy_str(Str(buf, n));
+}
+static Slice<KeyPattern> effective_key_patterns(Options* opts) {
+    if (opts && len(opts->key_patterns)) return opts->key_patterns;
+    Slice<KeyPattern> defs{};
+    Slice<Str> skip{};
+    skip.push(sstr("src/"));
+    defs.push(KeyPattern{sstr("service"), sstr("default"), skip});
+    defs.push(KeyPattern{sstr("custom"), sstr("default"), skip});
+    return defs;
+}
+static Str create_key_string(Str file_name, Str package_name, Str package_directory, Str class_name, const char* target,
+                             Slice<KeyPattern> patterns) {
+    Str target_s = sstr(target);
+    for (auto& kp : patterns) {
+        if (kp.target != target_s) continue;
         int slash = -1;
         for (int i = file_name.n - 1; i >= 0; --i)
             if (file_name[i] == '/') { slash = i; break; }
@@ -8767,12 +8920,12 @@ static void rule_deterministicKeys(RuleContext& ctx) {
         int dot = -1;
         for (int i = only.n - 1; i >= 0; --i)
             if (only[i] == '.') { dot = i; break; }
-        Str base = dot >= 0 ? only.to(dot) : only;
-        if (Strings::to_lower(base) == "index") base = {};
-        if (slash >= 0 && base.n == 0 && Strings::to_lower(only).n > 0) {}
-        Str dir = slash >= 0 ? file_name.to(slash) : Str{};
-        if (!Strings::has_prefix(dir, root)) continue;
-        Str sub = dir.from(root.n);
+        if (dot >= 0) only = only.to(dot);
+        if (Strings::to_lower(only) == "index") only = Str{};
+        if (only.n && only[0] == '/') only = only.from(1);
+        Str sub = slash >= 0 ? file_name.to(slash) : Str{};
+        if (!Strings::has_prefix(sub, package_directory)) continue;
+        sub = sub.from(package_directory.n);
         if (!Strings::has_suffix(sub, "/")) {
             Strings::Builder sb;
             sb.write_string(sub);
@@ -8780,13 +8933,26 @@ static void rule_deterministicKeys(RuleContext& ctx) {
             sub = copy_str(sb.view());
         }
         if (sub.n && sub[0] == '/') sub = sub.from(1);
-        if (Strings::has_prefix(sub, "src/")) sub = sub.from(4);
-        bool matches = equal_fold(base, class_name);
+        for (auto prefix : kp.skip_leading_path) {
+            if (Strings::has_prefix(sub, prefix)) {
+                sub = sub.from(prefix.n);
+                break;
+            }
+        }
+        bool class_matches = equal_fold(only, class_name);
         Slice<Str> parts{};
-        parts.push(pkg);
-        parts.push(sub);
-        parts.push(base);
-        if (!matches) parts.push(class_name);
+        if (kp.pattern == "package-identifier") {
+            parts.push(package_name);
+            parts.push(only);
+            if (!class_matches) parts.push(class_name);
+        } else if (kp.pattern == "identifier") {
+            parts.push(class_name);
+        } else {
+            parts.push(package_name);
+            parts.push(sub);
+            parts.push(only);
+            if (!class_matches) parts.push(class_name);
+        }
         Slice<Str> filtered{};
         for (auto part : parts) {
             while (part.n && part[0] == '/') part = part.from(1);
@@ -8798,7 +8964,44 @@ static void rule_deterministicKeys(RuleContext& ctx) {
             if (i) out.write_string(sstr("/"));
             out.write_string(filtered[i]);
         }
-        Str expected = copy_str(out.view());
+        Str full = copy_str(out.view());
+        if (kp.pattern == "default-hashed") return cyrb53_key(full);
+        return full;
+    }
+    return {};
+}
+static void rule_deterministicKeys(RuleContext& ctx) {
+    if (!ctx.opts) return;
+    Compiler::Program* prog = ctx.c->program;
+    auto patterns = effective_key_patterns(ctx.opts);
+    bool extended = ctx.opts->extended_key_detection;
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindClassDeclaration || !node->name()) continue;
+        Ast::Node* key_node = nullptr;
+        Str class_name{};
+        const char* target = nullptr;
+        if (match_context_tag_key(ctx.c, node, key_node, class_name)) target = "service";
+        if (!target) {
+            Ast::Node* self = nullptr;
+            Ast::Node* cname = nullptr;
+            Ast::Node* key = nullptr;
+            if (match_context_service_class(ctx.c, node, self, cname, key) && cname) {
+                key_node = key;
+                class_name = cname->text();
+                target = "service";
+            }
+        }
+        if (!target && match_data_tagged_key(ctx.c, node, "TaggedError", key_node, class_name)) target = "error";
+        if (!target && match_schema_tagged_key(ctx.c, node, "TaggedError", key_node, class_name)) target = "error";
+        if (!target && match_schema_tagged_key(ctx.c, node, "TaggedClass", key_node, class_name)) target = "taggedClass";
+        if (!target && match_data_tagged_key(ctx.c, node, "TaggedClass", key_node, class_name)) target = "taggedClass";
+        if (!target && match_schema_tagged_key(ctx.c, node, "TaggedRequest", key_node, class_name)) target = "taggedClass";
+        if (!target && extended && match_custom_identifier_key(ctx.c, node, key_node, class_name)) target = "custom";
+        if (!target || !key_node) continue;
+        Str root = key_root_directory(prog, ctx.sf);
+        if (!root.n) continue;
+        Str pkg = package_name_for(prog, ctx.sf);
+        Str expected = create_key_string(ctx.sf->file_name(), pkg, root, class_name, target, patterns);
         if (!expected.n) continue;
         Str actual = key_node->text();
         if (actual == expected) continue;
