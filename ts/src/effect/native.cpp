@@ -3115,6 +3115,7 @@ enum LazyFlags {
     LZ_ATMOST1 = 4,
     LZ_ATLEAST1 = 8,
     LZ_MULTI = 16,
+    LZ_ALLOW_ASYNC = 32,
 };
 struct LazyFn {
     Ast::Node* node{};
@@ -3137,7 +3138,7 @@ static bool statement_has_own_return(Ast::Node* n) {
 static bool parse_lazy_fn(Ast::Node* node, int flags, LazyFn& out) {
     node = skip_parens(node);
     if (!node || (node->kind != Ast::KindArrowFunction && node->kind != Ast::KindFunctionExpression)) return false;
-    if (Ast::combined_modifier_flags(node) & Ast::ModifierFlagsAsync) return false;
+    if (!(flags & LZ_ALLOW_ASYNC) && (Ast::combined_modifier_flags(node) & Ast::ModifierFlagsAsync)) return false;
     if (node->kind == Ast::KindFunctionExpression && node->as_function_expression()->asterisk_token) return false;
     if (!(flags & LZ_ALLOW_TP) && len(node->type_parameters()) > 0) return false;
     auto params = node->parameters();
@@ -4718,26 +4719,68 @@ static void rule_unnecessaryPipeChain(RuleContext& ctx) {
     }
 }
 
-static bool vitest_callback_returns_effect(Checker::Checker* c, Ast::Node* cb) {
-    LazyFn lazy{};
-    if (!parse_lazy_fn(cb, LZ_NONE, lazy)) return false;
-    auto t = c->get_type_of_expression(lazy.expr);
-    EffectParts parts{};
-    return t && effect_type(c, t, parts);
+static bool vitest_type_in_package(Checker::Checker* c, Ast::Node* node, const char* api, const char* pkg) {
+    if (!node) return false;
+    auto sym = reference_symbol_at_node(c, node);
+    if (!sym || sym->name() != sstr(api)) return false;
+    Str needle = sstr("/node_modules/") + sstr(pkg) + sstr("/");
+    for (auto d : sym->declarations()) {
+        auto f = Ast::get_source_file_of_node(d);
+        if (f && Strings::contains(f->file_name(), needle)) return true;
+    }
+    return false;
 }
-static bool is_vitest_test_callee(Checker::Checker* c, Ast::Node* callee, bool& is_test) {
-    // Walk the callee chain to a root symbol and see whether it comes from vitest.
-    Ast::Node* node = callee;
-    bool effect_aware = false;
-    bool hook = false;
-    bool plain_test = false;
-    while (node) {
+static bool vitest_any_module(Checker::Checker* c, Ast::Node* node) {
+    if (!node) return false;
+    auto sym = reference_symbol_at_node(c, node);
+    if (!sym) return false;
+    static const char* packages[] = {"vitest", "@vitest/runner", "@effect/vitest"};
+    for (auto d : sym->declarations()) {
+        auto f = Ast::get_source_file_of_node(d);
+        if (!f) continue;
+        Str fn = f->file_name();
+        for (auto pkg : packages)
+            if (Strings::contains(fn, sstr("/node_modules/") + sstr(pkg) + sstr("/"))) return true;
+    }
+    return false;
+}
+struct VitestRoot {
+    const char* name{};
+    bool effect_vitest{};
+};
+static VitestRoot match_vitest_root(Checker::Checker* c, Ast::Node* node) {
+    static const char* hook_names[] = {"afterAll", "afterEach", "aroundAll", "aroundEach", "beforeAll", "beforeEach"};
+    if (!vitest_any_module(c, node)) return {};
+    for (auto name : {"it", "test"}) {
+        if (vitest_type_in_package(c, node, name, "vitest") || vitest_type_in_package(c, node, name, "@vitest/runner"))
+            return {name, false};
+    }
+    if (vitest_type_in_package(c, node, "it", "@effect/vitest")) return {"it", true};
+    for (auto name : hook_names) {
+        if (vitest_type_in_package(c, node, name, "vitest") || vitest_type_in_package(c, node, name, "@vitest/runner"))
+            return {name, false};
+    }
+    return {};
+}
+static bool match_vitest_callee(Checker::Checker* c, Ast::Node* node, VitestRoot& root_out,
+                                Slice<Str>& members_out) {
+    Str members[64];
+    int count = 0;
+    while (node && count < 64) {
         node = skip_parens(node);
         if (!node) break;
+        auto root = match_vitest_root(c, node);
+        if (root.name) {
+            root_out = root;
+            Slice<Str> out{};
+            for (int i = count - 1; i >= 0; --i) out.push(members[i]);
+            members_out = out;
+            return true;
+        }
         if (node->kind == Ast::KindPropertyAccessExpression) {
             auto pa = node->as_property_access_expression();
-            Str nm = pa->name() ? pa->name()->text() : Str{};
-            if (nm == "effect" || nm == "live" || nm == "scoped" || nm == "scopedLive") effect_aware = true;
+            if (!pa->name()) return false;
+            members[count++] = pa->name()->text();
             node = pa->expression;
             continue;
         }
@@ -4745,26 +4788,62 @@ static bool is_vitest_test_callee(Checker::Checker* c, Ast::Node* callee, bool& 
             node = node->as_call_expression()->expression;
             continue;
         }
-        if (node->kind == Ast::KindIdentifier) {
-            auto sym = c->get_symbol_at_location(node);
-            auto target = alias_target_of(c, sym);
-            if (!target) return false;
-            bool in_vitest = false;
-            for (auto d : target->declarations()) {
-                auto f = Ast::get_source_file_of_node(d);
-                if (f && Strings::contains(f->file_name(), "vitest")) in_vitest = true;
-            }
-            if (!in_vitest) return false;
-            Str nm = node->text();
-            if (nm == "it" || nm == "test") plain_test = true;
-            if (nm == "beforeAll" || nm == "beforeEach" || nm == "afterAll" || nm == "afterEach" ||
-                nm == "aroundAll" || nm == "aroundEach")
-                hook = true;
-            is_test = plain_test && !hook;
-            if (hook) is_test = false;
-            return !effect_aware && (plain_test || hook);
+        if (node->kind == Ast::KindTaggedTemplateExpression) {
+            node = node->as_tagged_template_expression()->tag;
+            continue;
         }
         return false;
+    }
+    return false;
+}
+static int classify_vitest_callback(VitestRoot root, Slice<Str> members) {
+    static const char* modifiers[] = {"concurrent", "each", "fails", "for", "only", "prop", "runIf", "sequential", "skip", "skipIf", "todo"};
+    static const char* effect_aware[] = {"effect", "live", "scoped", "scopedLive"};
+    static const char* hook_names[] = {"afterAll", "afterEach", "aroundAll", "aroundEach", "beforeAll", "beforeEach"};
+    if (!root.name) return 0;
+    Str root_name = sstr(root.name);
+    for (auto h : hook_names)
+        if (root_name == sstr(h)) return len(members) == 0 ? 2 : 0;
+    if (root.effect_vitest && len(members) > 0)
+        for (auto m : effect_aware)
+            if (members[0] == sstr(m)) return 0;
+    if (len(members) == 1)
+        for (auto h : hook_names)
+            if (members[0] == sstr(h)) return 2;
+    for (int i = 0; i < len(members); ++i) {
+        bool ok = false;
+        for (auto m : modifiers)
+            if (members[i] == sstr(m)) { ok = true; break; }
+        if (!ok) return 0;
+    }
+    return 1;
+}
+static bool vitest_type_contains_effect(Checker::Checker* c, Checker::Type* t, int depth) {
+    for (auto m : union_members(t)) {
+        EffectParts parts{};
+        if (strict_effect_type(c, m, parts)) return true;
+        if (depth == 0 && is_reference_to_global_promise(c, m)) {
+            for (auto arg : c->get_type_arguments(m))
+                if (vitest_type_contains_effect(c, arg, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+static bool vitest_callback_returns_effect(Checker::Checker* c, Ast::Node* cb) {
+    auto cb_type = type_at_node(c, cb);
+    if (!cb_type) cb_type = c->get_type_of_expression(cb);
+    for (auto m : union_members(cb_type)) {
+        auto sigs = c->get_signatures_of_type(m, Checker::SignatureKindCall);
+        for (auto sig : sigs) {
+            auto rt = c->get_return_type_of_signature(sig);
+            if (vitest_type_contains_effect(c, rt, 0)) return true;
+        }
+    }
+    LazyFn lazy{};
+    if (parse_lazy_fn(cb, LZ_ATMOST1 | LZ_ALLOW_ASYNC, lazy)) {
+        auto et = type_at_node(c, lazy.expr);
+        if (!et) et = c->get_type_of_expression(lazy.expr);
+        return vitest_type_contains_effect(c, et, 0);
     }
     return false;
 }
@@ -4772,19 +4851,25 @@ static void rule_floatingEffectInVitest(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         auto call = node->as_call_expression();
-        bool is_test = false;
-        if (!is_vitest_test_callee(ctx.c, call->expression, is_test)) continue;
+        VitestRoot root{};
+        Slice<Str> members{};
+        if (!match_vitest_callee(ctx.c, call->expression, root, members)) continue;
+        int kind = classify_vitest_callback(root, members);
+        if (kind == 0) continue;
         if (!call->arguments) continue;
-        int start = is_test ? 1 : 0;
-        for (int i = start; i < len(call->arguments->nodes); ++i) {
+        int start = kind == 2 ? 0 : 1;
+        int n = len(call->arguments->nodes);
+        for (int i = start; i < n; ++i) {
             auto arg = call->arguments->nodes[i];
             if (!vitest_callback_returns_effect(ctx.c, arg)) continue;
+            Ast::Node* range = arg;
             LazyFn lazy{};
-            if (!parse_lazy_fn(arg, LZ_NONE, lazy)) continue;
-            add_hit(ctx, lazy.expr,
+            if (parse_lazy_fn(arg, LZ_ATMOST1, lazy)) range = lazy.expr;
+            add_hit(ctx, range,
                     "This Vitest callback returns an Effect that Vitest does not run. Use an Effect-aware test API "
                     "or run the Effect with Effect.runPromise. effect(floatingEffectInVitest)",
                     377105);
+            break;
         }
     }
 }
