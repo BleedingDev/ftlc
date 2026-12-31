@@ -111,9 +111,16 @@ sed 's/"diagnostics":true/"diagnostics":false/' base.json > next.json
 mv next.json base.json
 compare --noEmit
 test ! -s got
-# No plugin: the provider is not needed. Missing provider with the plugin must fail.
+# No plugin: no provider is needed.
 cp "$ftl" ./alone
 echo '{"extends":"./base.json","compilerOptions":{"plugins":[]},"files":["test.ts"]}' > plain.json
 ./alone --noEmit -p plain.json
-if ./alone --noEmit -p tsconfig.json 2> error; then exit 1; fi
-grep -q 'Effect analysis failed' error
+if "$ftl" --version | grep -q 'native C++'; then
+    # The native build carries the rules itself and runs from a copy with no
+    # other file beside it.
+    ./alone --noEmit -p tsconfig.json
+else
+    # Missing the provider with the plugin configured must fail.
+    if ./alone --noEmit -p tsconfig.json 2> error; then exit 1; fi
+    grep -q 'Effect analysis failed' error
+fi

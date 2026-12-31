@@ -47,7 +47,10 @@ template <class V> struct PagedLinkStore {
 
 struct PluginImport {
     Str name{};
-    u64 hash() const { return hash_all(name); }
+    // Raw JSON object of this plugin entry from the effective config. Kept so
+    // native plugin integrations can read options TypeScript does not type.
+    Any raw{};
+    u64 hash() const { return hash_all(name, raw); }
 };
 
 using StringLists = Collections::OrderedMap<Str, Slice<Str>>*;

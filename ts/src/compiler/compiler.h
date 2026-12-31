@@ -80,7 +80,7 @@ struct ProcessedFiles {
 
 struct Program : OutputPaths::OutputPathsHost, ProcessedFiles {
     ProgramConfig opts{};
-#ifdef FTL_EFFECT
+#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
     HashMap<Ast::SourceFile*, Slice<Ast::Diagnostic*>> effect_findings = make_map<Ast::SourceFile*, Slice<Ast::Diagnostic*>>();
 #endif
     ProgramHosts hosts{};

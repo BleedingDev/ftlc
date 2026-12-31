@@ -132,7 +132,7 @@ void parse_option(Any value, Slice<Core::PluginImport>& option) {
     if (!ok) return;
     option = Core::map<Any, Core::PluginImport>(plugins, [&](Any plugin) -> Core::PluginImport {
         auto [fields, is_map] = as_ok<JsonMap*>(plugin);
-        return {.name = is_map ? parse_string(fields->get_or_zero("name")) : Str("")};
+        return {.name = is_map ? parse_string(fields->get_or_zero("name")) : Str(""), .raw = plugin};
     });
 }
 

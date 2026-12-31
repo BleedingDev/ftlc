@@ -70,7 +70,10 @@ struct FS : Vfs::FS {
         name = Strings::trim_suffix(TsPath::get_base_file_name(config), ".json") + ".ftl.tsbuildinfo";
         file = TsPath::get_directory_path(config) + Str("/") + name;
         key = Strings::join(slice_of<Str>(self, pretty ? Str("pretty") : Str(), Strings::join(args, "\n")), "\n");
-#ifdef FTL_EFFECT
+#if defined(FTL_EFFECT_NATIVE)
+        // The native engine and the plugin policy are part of the cache identity.
+        key = key + "\neffect:native-v1";
+#elif defined(FTL_EFFECT)
         key = key + "\neffect:" + Strconv::format_uint(stamp_of(Effect::path()), 16);
 #endif
     }

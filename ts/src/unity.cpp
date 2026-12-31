@@ -128,6 +128,9 @@
 #include "compiler/processing_diagnostic.cpp"
 #include "compiler/program.cpp"
 #include "compiler/check_keys.cpp"
+#ifdef FTL_EFFECT_NATIVE
+#include "effect/native.cpp"
+#endif
 #include "compiler/file_include.cpp"
 #include "compiler/file_loader.cpp"
 #include "compiler/project_reference_file_mapper.cpp"

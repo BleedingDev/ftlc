@@ -282,7 +282,7 @@ struct LibHost : Compiler::CompilerHost {
     void trace(Diagnostics::Message* m, Slice<Any> a) override { in->trace(m, a); }
 };
 
-#ifdef FTL_EFFECT
+#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
 #include "cli/effect.cpp"
 #endif
 #include "cli/saved.cpp"
@@ -439,7 +439,9 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     if (opts->version == Core::TSTrue || opts->help == Core::TSTrue || opts->all == Core::TSTrue) {
         if (opts->version != Core::TSTrue && opts->all != Core::TSTrue) return print_help(out, pretty), 0;
         out.write_string("ftl-ts " FTL_TS_VERSION " (TypeScript " + Core::version_of_port + ")\n");
-#ifdef FTL_EFFECT
+#if defined(FTL_EFFECT_NATIVE)
+        out.write_string("Effect diagnostics 0.80.0 (native C++)\n");
+#elif defined(FTL_EFFECT)
 #ifdef FTL_EFFECT_DIRECT
         out.write_string("Effect diagnostics 0.80.0 (direct rules, tsrs 7.1.0 type queries)\n");
 #else
@@ -451,7 +453,7 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     }
     if (auto why = unsupported(opts)) return refuse(why);
     if (builds && opts->watch == Core::TSTrue) return refuse("--build --watch is not supported");
-#ifdef FTL_EFFECT
+#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
     if (!given && (builds || opts->watch == Core::TSTrue)) Effect::load();
 #endif
     if (builds)
@@ -569,7 +571,7 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     po.config = cmd;
     po.host = host;
     auto* prog = Compiler::new_program(po);
-#ifdef FTL_EFFECT
+#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
     double effect_start = seconds();
     // Release the provider's typed graph before constructing FTL's checkers.
     Slice<Ast::Diagnostic*> effect_diags;
@@ -589,18 +591,18 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     if (saves || is_watched) fs.skip_known(prog);
     double t2 = seconds();
     usize m2 = arena_bytes();
-#ifdef FTL_EFFECT
+#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
     t2 -= effect_time;
 #endif
     prog->bind_source_files();
     double t3 = seconds();
     usize m3 = arena_bytes();
-#ifdef FTL_EFFECT
+#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
     t3 -= effect_time; // Charge the semantic pass to Check time, not Bind time.
 #endif
     auto diags = prog->get_diagnostics();
     bool blocking = len(diags) != 0;
-#ifdef FTL_EFFECT
+#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
     if (len(effect_diags)) {
         diags.push_all(effect_diags);
         diags = Compiler::sort_and_deduplicate_diagnostics(diags);

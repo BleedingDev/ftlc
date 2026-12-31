@@ -1,12 +1,25 @@
 // MIT License, see LICENSE
-// Optional macOS build. Only load the pinned provider beside the real executable;
-// never resolve native code from the project, plugin name or working directory.
+// Optional Effect diagnostics. Two mutually exclusive integrations share this
+// file: FTL_EFFECT_NATIVE is the standalone C++ implementation inside FTL;
+// FTL_EFFECT loads the macOS provider used by the earlier prototypes.
+#ifndef FTL_EFFECT_NATIVE
 #ifndef __APPLE__
 #error FTL_EFFECT currently requires macOS
 #endif
 #include <dlfcn.h>
+#endif
 
 namespace Effect {
+#ifdef FTL_EFFECT_NATIVE
+static Str path() { return Str("native"); }
+static void load() {}
+static int check(Compiler::Program* program, TsOptions::ParsedCommandLine* cmd, Str config, Slice<Str> args,
+                 Slice<Ast::Diagnostic*>& diags) {
+    bool blocking = false;
+    diags = EffectNative::run(program, cmd, config, blocking);
+    return blocking ? 1 : 0;
+}
+#else
 static Str path() {
     char buf[PATH_MAX];
     Str exe = own_path();
@@ -77,4 +90,5 @@ static int check(Compiler::Program* program, TsOptions::ParsedCommandLine* cmd, 
     diags = pass.found;
     return result;
 }
+#endif
 }
