@@ -9911,6 +9911,50 @@ static bool pflow_substitutes_container_binder(Checker::Checker* c, Slice<Checke
     }
     return container;
 }
+static bool pflow_visit_recursive_type_alias(Checker::Checker* c, HashMap<Ast::Symbol*, bool>& visiting,
+                                              Ast::Node* node) {
+    if (!node) return false;
+    if (node->kind != Ast::KindIdentifier) {
+        bool found = false;
+        node->for_each_child([&](Ast::Node* child) -> bool {
+            if (pflow_visit_recursive_type_alias(c, visiting, child)) {
+                found = true;
+                return true;
+            }
+            return false;
+        });
+        return found;
+    }
+    auto symbol = c->get_symbol_at_location(node);
+    if (!symbol) return false;
+    symbol = alias_target_of(c, symbol);
+    if (!symbol || !(symbol->flags() & Ast::SymbolFlagsTypeAlias)) return false;
+    auto [active, has_active] = visiting.find(symbol);
+    if (has_active) return active;
+    visiting.set(symbol, true);
+    for (auto alias_declaration : symbol->declarations()) {
+        if (alias_declaration && alias_declaration->kind == Ast::KindTypeAliasDeclaration) {
+            auto type_node = alias_declaration->as_type_alias_declaration()->type;
+            if (type_node && pflow_visit_recursive_type_alias(c, visiting, type_node)) return true;
+        }
+    }
+    visiting.set(symbol, false);
+    return false;
+}
+static bool pflow_uses_recursive_type_alias(Checker::Checker* c, Ast::Node* declaration) {
+    if (!declaration) return true;
+    auto return_type = declaration->type();
+    if (!return_type) return true;
+    HashMap<Ast::Symbol*, bool> visiting = make_map<Ast::Symbol*, bool>();
+    for (auto type_parameter : declaration->type_parameters())
+        if (pflow_visit_recursive_type_alias(c, visiting, type_parameter)) return true;
+    for (auto parameter : declaration->parameters()) {
+        if (!parameter) continue;
+        auto pd = parameter->kind == Ast::KindParameter ? parameter->as_parameter_declaration() : nullptr;
+        if (pd && pd->type && pflow_visit_recursive_type_alias(c, visiting, pd->type)) return true;
+    }
+    return pflow_visit_recursive_type_alias(c, visiting, return_type);
+}
 static bool pflow_instantiates_to_data_first(Checker::Checker* c, Checker::Signature* data_first,
                                              Checker::Signature* candidate, int subject_index) {
     auto left_parameters = data_first->parameters;
@@ -9935,6 +9979,7 @@ static bool pflow_instantiates_to_data_first(Checker::Checker* c, Checker::Signa
     auto self_type = c->get_type_of_symbol(returned->parameters[0]);
     if (!pflow_contains_type(binders, self_type) || !c->get_constraint_of_type_parameter(self_type)) return false;
     if (!candidate->declaration()) return false;
+    if (pflow_uses_recursive_type_alias(c, candidate->declaration())) return false;
     Slice<Ast::Symbol*> paired{};
     for (int i = 0; i < len(right_parameters); ++i) {
         if (i == subject_index) paired.push(returned->parameters[0]);
