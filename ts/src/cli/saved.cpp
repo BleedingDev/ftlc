@@ -72,7 +72,7 @@ struct FS : Vfs::FS {
         key = Strings::join(slice_of<Str>(self, pretty ? Str("pretty") : Str(), Strings::join(args, "\n")), "\n");
 #if defined(FTL_EFFECT_NATIVE)
         // The native engine and the plugin policy are part of the cache identity.
-        key = key + "\neffect:native-v1";
+        key = key + "\neffect:native-v2";
 #elif defined(FTL_EFFECT)
         key = key + "\neffect:" + Strconv::format_uint(stamp_of(Effect::path()), 16);
 #endif
@@ -308,8 +308,21 @@ struct FS : Vfs::FS {
             if (folder.n > 1 && !Strings::has_prefix(file, folder + "/")) output_folders.push(folder);
         Slice<Xxh3::Uint128> good;
         failed = make_map<Xxh3::Uint128, Str>();
+#ifdef FTL_EFFECT_NATIVE
+        // Native Effect findings are not stored in file->errors, so a file
+        // with findings must stay dirty and be re-checked on the next run.
+        Collections::Set<Xxh3::Uint128> effect_dirty;
+#endif
         for (auto [i, file] : enumerate(program->get_source_files())) {
             if (!file->is_known && (!program->types_checked || program->skip_type_checking(file))) continue;
+#ifdef FTL_EFFECT_NATIVE
+            if (auto [findings, has_findings] = program->effect_findings.load(file);
+                has_findings && len(findings)) {
+                effect_dirty.add(keys[i]);
+                effect_dirty.add(with_declarations(keys[i]));
+                continue;
+            }
+#endif
             if (len(file->errors)) {
                 Writer w;
                 for (auto error : file->errors) put(w, file, error);
@@ -323,7 +336,12 @@ struct FS : Vfs::FS {
         for (auto& k : good) is_new.add(k);
         learn_shapes(program);
         for (auto& k : known)
-            if (len(good) < 8 * len(keys) && !is_new.has(k)) good.push(k);
+            if (len(good) < 8 * len(keys) && !is_new.has(k)
+#ifdef FTL_EFFECT_NATIVE
+                && !effect_dirty.has(k)
+#endif
+            )
+                good.push(k);
         known = good;
     }
     void learn_shapes(Compiler::Program* program) {

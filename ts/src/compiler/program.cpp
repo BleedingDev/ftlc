@@ -763,8 +763,9 @@ Slice<Ast::Diagnostic*> Program::with_bind_diagnostics(Ast::SourceFile* source_f
     EffectNative::collect_for_file(this, source_file);
 #endif
 #if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
-    if (len(source_file->comment_directives) && effect_findings.has(source_file)) {
-        auto used = get_diagnostics_with_preceding_directives(source_file, effect_findings[source_file]).b;
+    if (auto [findings, has_findings] = effect_findings.load(source_file);
+        len(source_file->comment_directives) && has_findings && len(findings)) {
+        auto used = get_diagnostics_with_preceding_directives(source_file, findings).b;
         for (auto [line, directive] : used)
             if (directive.kind == Ast::CommentDirectiveKindIgnore) directives_by_line.set(line, directive);
     }

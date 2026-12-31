@@ -81,7 +81,9 @@ struct ProcessedFiles {
 struct Program : OutputPaths::OutputPathsHost, ProcessedFiles {
     ProgramConfig opts{};
 #if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
-    HashMap<Ast::SourceFile*, Slice<Ast::Diagnostic*>> effect_findings = make_map<Ast::SourceFile*, Slice<Ast::Diagnostic*>>();
+    // Checker workers record Effect findings while other workers fingerprint
+    // their files, so the map must be safe for concurrent load/store.
+    Collections::SyncMap<Ast::SourceFile*, Slice<Ast::Diagnostic*>> effect_findings{};
 #endif
     ProgramHosts hosts{};
     Module::DefaultResolver* resolver{};

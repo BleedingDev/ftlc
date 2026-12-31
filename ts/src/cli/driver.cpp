@@ -582,9 +582,10 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     for (auto d : effect_diags) {
         auto* file = d->file();
         if (!file || !len(file->comment_directives)) continue;
-        auto uses = prog->effect_findings[file];
+        auto [existing, _] = prog->effect_findings.load(file);
+        auto uses = existing;
         uses.push(d);
-        prog->effect_findings.set(file, uses);
+        prog->effect_findings.store(file, uses);
     }
     double effect_time = seconds() - effect_start;
 #endif
