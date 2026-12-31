@@ -571,7 +571,7 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     po.config = cmd;
     po.host = host;
     auto* prog = Compiler::new_program(po);
-#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
+#if defined(FTL_EFFECT) && !defined(FTL_EFFECT_NATIVE)
     double effect_start = seconds();
     // Release the provider's typed graph before constructing FTL's checkers.
     Slice<Ast::Diagnostic*> effect_diags;
@@ -591,18 +591,29 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     if (saves || is_watched) fs.skip_known(prog);
     double t2 = seconds();
     usize m2 = arena_bytes();
-#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
+#if defined(FTL_EFFECT) && !defined(FTL_EFFECT_NATIVE)
     t2 -= effect_time;
 #endif
     prog->bind_source_files();
     double t3 = seconds();
     usize m3 = arena_bytes();
-#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
+#if defined(FTL_EFFECT) && !defined(FTL_EFFECT_NATIVE)
     t3 -= effect_time; // Charge the semantic pass to Check time, not Bind time.
 #endif
     auto diags = prog->get_diagnostics();
     bool blocking = len(diags) != 0;
-#if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
+#if defined(FTL_EFFECT_NATIVE)
+    {
+        Slice<Ast::Diagnostic*> effect_diags;
+        bool effect_blocking = false;
+        effect_diags = EffectNative::finish(prog, cmd, config, effect_blocking);
+        if (len(effect_diags)) {
+            diags.push_all(effect_diags);
+            diags = Compiler::sort_and_deduplicate_diagnostics(diags);
+        }
+        blocking = blocking || effect_blocking;
+    }
+#elif defined(FTL_EFFECT)
     if (len(effect_diags)) {
         diags.push_all(effect_diags);
         diags = Compiler::sort_and_deduplicate_diagnostics(diags);

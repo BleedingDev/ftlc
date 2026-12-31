@@ -13,11 +13,12 @@ namespace Effect {
 #ifdef FTL_EFFECT_NATIVE
 static Str path() { return Str("native"); }
 static void load() {}
-static int check(Compiler::Program* program, TsOptions::ParsedCommandLine* cmd, Str config, Slice<Str> args,
+static int check(Compiler::Program*, TsOptions::ParsedCommandLine*, Str, Slice<Str>,
                  Slice<Ast::Diagnostic*>& diags) {
-    bool blocking = false;
-    diags = EffectNative::run(program, cmd, config, blocking);
-    return blocking ? 1 : 0;
+    // The native pass is collected per typed file inside the owning checker and
+    // finalized in the driver after the ordinary semantic pass.
+    diags = {};
+    return 0;
 }
 #else
 static Str path() {

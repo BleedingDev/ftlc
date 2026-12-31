@@ -64,6 +64,11 @@ struct DirectiveSet {
     Slice<Directive*> sections{};
     HashMap<int, bool> used = make_map<int, bool>();
 };
+struct Override {
+    Slice<Str> include{};
+    Slice<Str> exclude{};
+    Collections::OrderedMap<Str, Severity>* severities{};
+};
 struct Options {
     bool present{};
     bool diagnostics{true};
@@ -72,7 +77,103 @@ struct Options {
     bool ignore_warnings_exit{false};
     bool ignore_errors_exit{false};
     Collections::OrderedMap<Str, Severity>* severities{};
+    Slice<Override> overrides{};
+    Slice<Str> allowed_unstable{};
+    Slice<Str> allowed_experimental{};
 };
+
+static bool glob_segment_matches(Str pattern, Str text) {
+    int pi = 0, ti = 0, star = -1, mark = 0;
+    while (ti < text.n) {
+        if (pi < pattern.n && (pattern[pi] == '?' || pattern[pi] == text[ti])) {
+            ++pi;
+            ++ti;
+        } else if (pi < pattern.n && pattern[pi] == '*') {
+            star = pi++;
+            mark = ti;
+        } else if (star >= 0) {
+            pi = star + 1;
+            ti = ++mark;
+        } else return false;
+    }
+    while (pi < pattern.n && pattern[pi] == '*') ++pi;
+    return pi == pattern.n;
+}
+static Slice<Str> split_path_parts(Str s) {
+    Slice<Str> out{};
+    int from = 0;
+    for (int i = 0; i <= s.n; ++i) {
+        if (i == s.n || s[i] == '/') {
+            out.push(s.sub(from, i));
+            from = i + 1;
+        }
+    }
+    return out;
+}
+static bool glob_parts_match(Slice<Str> pat, int pi, Slice<Str> path, int si) {
+    while (pi < len(pat)) {
+        Str p = pat[pi];
+        if (p == "**") {
+            for (int k = si; k <= len(path); ++k)
+                if (glob_parts_match(pat, pi + 1, path, k)) return true;
+            return false;
+        }
+        if (si >= len(path)) return false;
+        if (!glob_segment_matches(p, path[si])) return false;
+        ++pi;
+        ++si;
+    }
+    return si == len(path);
+}
+static bool glob_match_path(Str pattern, Str path, Str base_dir) {
+    if (pattern == "") return false;
+    if (Strings::has_prefix(pattern, "${configDir}")) pattern = base_dir + pattern.from(12);
+    else if (!Strings::has_prefix(pattern, "/") && base_dir.n) pattern = base_dir + Str("/") + pattern;
+    auto pat = split_path_parts(pattern);
+    auto parts = split_path_parts(path);
+    return glob_parts_match(pat, 0, parts, 0);
+}
+static Slice<Str> json_string_list(Any v) {
+    Slice<Str> out{};
+    auto [arr, ok] = as_ok<Slice<Any>>(v);
+    if (ok) {
+        for (auto item : arr)
+            if (item.is<Str>()) out.push(as<Str>(item));
+    }
+    return out;
+}
+static Collections::OrderedMap<Str, Severity>* parse_severity_map(Any value) {
+    auto* out = create<Collections::OrderedMap<Str, Severity>>();
+    if (auto m = as<TsOptions::JsonMap*>(value)) {
+        for (auto [k, v] : each(m))
+            if (v.is<Str>()) out->set(k, parse_severity(as<Str>(v)));
+    }
+    return out;
+}
+static Collections::OrderedMap<Str, Severity>* effective_severities(Options& o, Str file_name, Str base_dir) {
+    if (!len(o.overrides)) return o.severities;
+    auto* out = create<Collections::OrderedMap<Str, Severity>>();
+    if (o.severities)
+        for (auto [k, v] : o.severities->mp) out->set(k, v);
+    for (auto& ov : o.overrides) {
+        bool matched = true;
+        if (len(ov.include)) {
+            matched = false;
+            for (auto p : ov.include)
+                if (glob_match_path(p, file_name, base_dir)) { matched = true; break; }
+        }
+        if (matched && len(ov.exclude)) {
+            for (auto p : ov.exclude)
+                if (glob_match_path(p, file_name, base_dir)) {
+                    matched = false;
+                    break;
+                }
+        }
+        if (!matched || !ov.severities) continue;
+        for (auto [k, v] : ov.severities->mp) out->set(k, v);
+    }
+    return out;
+}
 
 static bool is_geometry_char(char c) {
     return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':' ||
@@ -102,7 +203,13 @@ static Slice<Directive*> collect_directives(Str text) {
             while (q < ln.n && (ln[q] == ' ' || ln[q] == '\t' || ln[q] == '\r' || ln[q] == '\f' || ln[q] == '\v')) ++q;
             if (q > p && q < ln.n) {
                 int e = q;
-                while (e < ln.n && is_geometry_char(ln[e])) ++e;
+                while (e < ln.n) {
+                    while (e < ln.n && is_geometry_char(ln[e])) ++e;
+                    int look = e;
+                    while (look < ln.n && (ln[look] == ' ' || ln[look] == '\t' || ln[look] == '\r')) ++look;
+                    if (look > e && look < ln.n && is_geometry_char(ln[look])) e = look;
+                    else break;
+                }
                 Slice<RuleSeverity> rules{};
                 for (Str chunk : Strings::split(ln.sub(q, e), Str(" "))) {
                     if (!len(chunk)) continue;
@@ -227,13 +334,27 @@ struct Options ParseOptions(TsOptions::ParsedCommandLine* cmd) {
             auto sv = fields->get_or_zero("diagnosticSeverity");
             if (sv != nullptr) {
                 if (auto m = as<TsOptions::JsonMap*>(sv)) {
-                    o.severities = create<Collections::OrderedMap<Str, Severity>>();
-                    for (auto [k, v] : each(m)) {
-                        if (v.is<Str>()) o.severities->set(k, parse_severity(as<Str>(v)));
-                    }
+                    o.severities = parse_severity_map(sv);
                 } else {
                     // diagnosticSeverity: null explicitly disables the plugin.
                     o.present = false;
+                }
+            }
+            o.allowed_unstable = json_string_list(fields->get_or_zero("allowedUnstableApis"));
+            o.allowed_experimental = json_string_list(fields->get_or_zero("allowedExperimentalApis"));
+            auto [ovs, has_ovs] = as_ok<Slice<Any>>(fields->get_or_zero("overrides"));
+            if (has_ovs) {
+                for (auto item : ovs) {
+                    auto m = as<TsOptions::JsonMap*>(item);
+                    if (!m) continue;
+                    Override ov;
+                    ov.include = json_string_list(m->get_or_zero("include"));
+                    ov.exclude = json_string_list(m->get_or_zero("exclude"));
+                    if (auto opts2 = as<TsOptions::JsonMap*>(m->get_or_zero("options"))) {
+                        auto s2 = opts2->get_or_zero("diagnosticSeverity");
+                        if (s2 != nullptr && s2.is<TsOptions::JsonMap*>()) ov.severities = parse_severity_map(s2);
+                    }
+                    o.overrides.push(ov);
                 }
             }
         }
@@ -437,6 +558,7 @@ struct RuleContext {
     Ast::SourceFile* sf{};
     Slice<Hit>* hits{};
     HashMap<Ast::Node*, bool>* matched{};
+    Options* opts{};
     void add(int start, int end, Str msg, i32 code = 0) {
         Hit h;
         h.code = code;
@@ -824,11 +946,14 @@ static void rule_asyncFunction(RuleContext& ctx) {
             case Ast::KindFunctionExpression:
             case Ast::KindArrowFunction:
             case Ast::KindMethodDeclaration:
-                if (node->modifier_flags() & Ast::ModifierFlagsAsync)
-                    add_hit(ctx, node,
+                if (node->modifier_flags() & Ast::ModifierFlagsAsync) {
+                    Ast::Node* loc = node->name();
+                    if (!loc) loc = node;
+                    add_hit(ctx, loc,
                             "This code declares an async function, consider representing this async control flow with "
                             "Effect values and `Effect.gen`. effect(asyncFunction)",
                             377081);
+                }
                 break;
             default: break;
         }
@@ -1134,8 +1259,8 @@ static bool is_finite_number_literal(Ast::Node* n, Str& text_out) {
         n = Ast::skip_parentheses(u->operand);
     }
     if (!n) return false;
-    text_out = n->text();
-    if (n->kind == Ast::KindIdentifier) return n->text() == "NaN" || n->text() == "Infinity";
+    if (n->kind == Ast::KindIdentifier)
+        return n->text() == "NaN" || n->text() == "Infinity";
     if (n->kind == Ast::KindPropertyAccessExpression) {
         auto pa = n->as_property_access_expression();
         if (pa->expression && Ast::is_identifier(pa->expression) && pa->expression->text() == "Number" &&
@@ -1167,9 +1292,7 @@ static void rule_schemaLiteralNonFinite(RuleContext& ctx) {
         for (auto v : values) {
             Str text;
             if (!is_finite_number_literal(v, text)) continue;
-            Str shown = Ast::skip_parentheses(v)->text();
-            // Source text for prefix unary expressions needs the full node range.
-            if (Ast::is_prefix_unary_expression(v)) shown = ctx.sf->text().sub(error_start(ctx.sf, v), error_end(ctx.sf, v));
+            Str shown = ctx.sf->text().sub(error_start(ctx.sf, v), error_end(ctx.sf, v));
             Str msg = "Schema literal values must be finite numbers; `" + shown + "` throws during schema "
                       "construction. Use a finite literal or model non-finite values with a refined "
                       "Schema.Number. effect(schemaLiteralNonFinite)";
@@ -1345,25 +1468,38 @@ static void rule_effectFnIife(RuleContext& ctx) {
         auto outer = node->as_call_expression();
         if (!outer->expression || outer->expression->kind != Ast::KindCallExpression) continue;
         auto inner = outer->expression->as_call_expression();
-        auto callee = inner->expression;
-        if (!callee) continue;
-        bool is_fn = is_effect_api(ctx.c, callee, "fn");
-        bool is_untraced = is_effect_api(ctx.c, callee, "fnUntraced");
+        // The inner call must already have received the generator callback:
+        // IIFE is Effect.fn(...)(function*(){...})(), not the normal curried form.
+        bool has_generator = false;
+        for (auto arg : inner->arguments ? Slice<Ast::Node*>(inner->arguments->nodes) : Slice<Ast::Node*>()) {
+            auto a = Ast::skip_parentheses(arg);
+            if (a && Ast::is_function_like(a)) has_generator = true;
+        }
+        if (!has_generator) continue;
+        Ast::Node* api_callee = nullptr;
+        Ast::Node* trace_arg = nullptr;
+        if (Ast::is_property_access_expression(inner->expression)) {
+            api_callee = inner->expression;
+        } else if (Ast::is_call_expression(inner->expression)) {
+            auto api_call = inner->expression->as_call_expression();
+            api_callee = api_call->expression;
+            if (api_call->arguments && len(api_call->arguments->nodes) > 0) trace_arg = api_call->arguments->nodes[0];
+        }
+        if (!api_callee) continue;
+        bool is_fn = is_effect_api(ctx.c, api_callee, "fn");
+        bool is_untraced = is_effect_api(ctx.c, api_callee, "fnUntraced");
         if (!is_fn && !is_untraced) continue;
         Str module_name = "Effect";
-        Ast::Node* base = callee;
-        if (Ast::is_property_access_expression(base)) {
-            auto pa = base->as_property_access_expression();
+        if (Ast::is_property_access_expression(api_callee)) {
+            auto pa = api_callee->as_property_access_expression();
             if (pa->expression && Ast::is_identifier(pa->expression)) module_name = pa->expression->text();
         }
         Str variant = sstr(is_untraced ? "fnUntraced" : "fn");
         Str trace_hint{};
-        if (inner->arguments && len(inner->arguments->nodes) > 0) {
-            auto arg = inner->arguments->nodes[0];
-            if (arg && (arg->kind == Ast::KindStringLiteral || arg->kind == Ast::KindNoSubstitutionTemplateLiteral)) {
-                Str txt = ctx.sf->text().sub(arg->pos(), arg->end());
-                trace_hint = " with Effect.withSpan(" + txt + ") piped in the end to maintain tracing spans";
-            }
+        if (trace_arg && (trace_arg->kind == Ast::KindStringLiteral ||
+                          trace_arg->kind == Ast::KindNoSubstitutionTemplateLiteral)) {
+            Str txt = ctx.sf->text().sub(trace_arg->pos(), trace_arg->end());
+            trace_hint = " with Effect.withSpan(" + txt + ") piped in the end to maintain tracing spans";
         }
         Str msg = "`" + module_name + "." + variant +
                   "` returns a reusable function that can take arguments, but it is invoked immediately here. "
@@ -1531,16 +1667,21 @@ static void rule_schemaStructWithTag(RuleContext& ctx) {
         auto arg = Ast::skip_parentheses(node->arguments()[0]);
         if (!arg || arg->kind != Ast::KindObjectLiteralExpression) continue;
         for (auto prop : arg->properties()) {
-            auto name = prop->name();
-            if (name && ((Ast::is_identifier(name) && name->text() == "_tag") ||
-                         (Ast::is_string_literal(name) && name->text() == "_tag"))) {
-                add_hit(ctx, node,
-                        "This `Schema.Struct` includes a `_tag` field. `Schema.TaggedStruct` is the tagged-struct "
-                        "form for this pattern and makes the tag optional in the constructor. "
-                        "effect(schemaStructWithTag)",
-                        377036);
-                break;
-            }
+            if (!prop || prop->kind != Ast::KindPropertyAssignment) continue;
+            auto pa = prop->as_property_assignment();
+            auto name = pa->name();
+            if (!name || !Ast::is_identifier(name) || name->text() != "_tag") continue;
+            auto init = pa->initializer;
+            if (!init || init->kind != Ast::KindCallExpression) continue;
+            auto lit = init->as_call_expression();
+            if (!is_effect_api(ctx.c, lit->expression, "Literal")) continue;
+            if (!lit->arguments || len(lit->arguments->nodes) != 1) continue;
+            if (lit->arguments->nodes[0]->kind != Ast::KindStringLiteral) continue;
+            add_hit(ctx, node,
+                    "This `Schema.Struct` includes a `_tag` field. `Schema.TaggedStruct` is the tagged-struct form "
+                    "for this pattern and makes the tag optional in the constructor. effect(schemaStructWithTag)",
+                    377036);
+            break;
         }
     }
 }
@@ -1602,7 +1743,9 @@ static void rule_newSchemaClass(RuleContext& ctx) {
         auto cls = class_declaration_of(ctx.c, ne->expression);
         if (!cls || !class_extends_expression(ctx.c, cls, "Class", "Schema")) continue;
         auto name = cls->name();
-        Str cls_name = name && Ast::is_identifier(name) ? name->text() : ne->expression->text();
+        Str cls_name = name && Ast::is_identifier(name)
+                           ? name->text()
+                           : ctx.sf->text().sub(error_start(ctx.sf, ne->expression), error_end(ctx.sf, ne->expression));
         Str m = Str("This Schema class is constructed with `new`. `") + cls_name +
                 ".make(...)` can be used to construct the Schema class instance. effect(newSchemaClass)";
         add_hit(ctx, ne->expression, m, 377094);
@@ -1857,6 +2000,124 @@ static void rule_errorPayloadShadowsName(RuleContext& ctx) {
         }
     }
 }
+
+static Str stability_module_name(Str file) {
+    int nm = Strings::last_index(file, "/node_modules/");
+    if (nm < 0) return {};
+    Str rest = file.from(nm + 14);
+    int slash = Strings::index_byte(rest, '/');
+    if (slash < 0) return {};
+    Str pkg = rest.to(slash);
+    Str after = rest.from(slash + 1);
+    if (Strings::has_prefix(pkg, "@")) {
+        int s2 = Strings::index_byte(after, '/');
+        if (s2 < 0) return {};
+        pkg = rest.to(slash + 1 + s2);
+        after = after.from(s2 + 1);
+    }
+    static const char* prefixes[] = {"dist/dts/", "dist/esm/", "dist/cjs/", "src/", "dist/"};
+    for (auto p : prefixes) {
+        Str ps = sstr(p);
+        if (Strings::has_prefix(after, ps)) { after = after.from(ps.n); break; }
+    }
+    static const char* exts[] = {".d.ts", ".d.mts", ".d.cts", ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"};
+    for (auto e : exts) {
+        Str es = sstr(e);
+        if (Strings::has_suffix(after, es)) { after = after.to(after.n - es.n); break; }
+    }
+    int last_slash = Strings::last_index_byte(after, '/');
+    Str base = last_slash >= 0 ? after.from(last_slash + 1) : after;
+    if (base == "index") after = last_slash >= 0 ? after.to(last_slash) : Str{};
+    if (!after.n) return pkg;
+    return pkg + Str("/") + after;
+}
+static Str declaration_stability_tag(Ast::SourceFile* sf, Ast::Node* decl) {
+    if (!sf || !decl) return {};
+    int start = error_start(sf, decl);
+    Str before = sf->text().to(start);
+    int at = Strings::last_index(before, "/**");
+    if (at < 0) return {};
+    Str region = before.from(at);
+    int close = Strings::index(region, "*/");
+    if (close < 0) return {};
+    if (close + 2 < region.n) {
+        Str between = Strings::trim_space(region.from(close + 2));
+        if (between.n) return {};
+    }
+    if (Strings::contains(region, "@stability unstable")) return "unstable";
+    if (Strings::contains(region, "@stability experimental")) return "experimental";
+    return {};
+}
+static bool symbol_allowed(Slice<Str> allowed, Str module_name, Str sym_name) {
+    for (auto entry : allowed) {
+        int hash = Strings::index_byte(entry, '#');
+        Str mod = hash >= 0 ? entry.to(hash) : entry;
+        Str mem = hash >= 0 ? entry.from(hash + 1) : Str{};
+        if (hash < 0) {
+            if (mod.n && (module_name == mod || Strings::has_prefix(module_name, mod + Str("/")))) return true;
+        } else if (mod == module_name && mem == sym_name) return true;
+    }
+    return false;
+}
+static void run_stability_api(RuleContext& ctx, int mode) {
+    Slice<Str>& allowed = mode == 1 ? ctx.opts->allowed_experimental : ctx.opts->allowed_unstable;
+    Str wanted = sstr(mode == 1 ? "experimental" : "unstable");
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindIdentifier) continue;
+        if (Ast::is_declaration_name_or_import_property_name(node)) continue;
+        auto pp = node->parent;
+        if (pp && ((Ast::is_qualified_name(pp) && pp->as_qualified_name()->left == node) ||
+                   (Ast::is_property_access_expression(pp) && pp->as_property_access_expression()->expression == node)))
+            continue;
+        auto raw_sym = ctx.c->get_symbol_at_location(node);
+        if (!raw_sym) continue;
+        Slice<Ast::Symbol*> candidates{};
+        candidates.push(raw_sym);
+        auto target = alias_target_of(ctx.c, raw_sym);
+        if (target && target != raw_sym) candidates.push(target);
+        Ast::Node* decl = nullptr;
+        Str tag{};
+        Ast::Symbol* decl_sym = raw_sym;
+        for (auto cand : candidates) {
+            for (auto d : cand->declarations()) {
+                auto f = Ast::get_source_file_of_node(d);
+                tag = declaration_stability_tag(f, d);
+                if (!tag.n && d->kind == Ast::KindVariableDeclaration) {
+                    auto list = d->parent;
+                    auto stmt = list ? list->parent : nullptr;
+                    if (stmt && stmt->kind == Ast::KindVariableStatement) {
+                        auto f2 = Ast::get_source_file_of_node(stmt);
+                        tag = declaration_stability_tag(f2, stmt);
+                    }
+                }
+                if (tag.n) { decl = d; decl_sym = cand; break; }
+                if (decl) break;
+            }
+            if (decl) break;
+        }
+        if (!decl) continue;
+        if (tag != wanted) continue;
+        auto f = Ast::get_source_file_of_node(decl);
+        Str mod = stability_module_name(f->file_name());
+        if (!mod.n) continue;
+        Str sym_name = node->text();
+        if (!sym_name.n) sym_name = raw_sym->name();
+        if (!sym_name.n || sym_name[0] == '/') sym_name = decl_sym->name();
+        if (!sym_name.n || sym_name[0] == '/') {
+            auto decl_symbol = ctx.c->get_symbol_of_declaration(decl);
+            if (decl_symbol) sym_name = decl_symbol->name();
+        }
+        Str api = mod + Str("#") + sym_name;
+        if (symbol_allowed(allowed, mod, sym_name)) continue;
+        Str msg = mode == 1
+                      ? Str("`") + api + "` is an experimental API. effect(experimentalApiUsage)"
+                      : Str("`") + api + "` is an unstable API. Breaking changes may happen between versions. "
+                                              "effect(unstableApiUsage)";
+        add_hit(ctx, node, msg, mode == 1 ? 377135 : 377136);
+    }
+}
+static void rule_unstableApiUsage(RuleContext& ctx) { run_stability_api(ctx, 0); }
+static void rule_experimentalApiUsage(RuleContext& ctx) { run_stability_api(ctx, 1); }
 using RuleFn = void (*)(RuleContext&);
 static RuleFn rule_function(Str name) {
     if (name == "floatingEffect") return rule_floatingEffect;
@@ -1908,6 +2169,8 @@ static RuleFn rule_function(Str name) {
     if (name == "instanceOfSchema") return rule_instanceOfSchema;
     if (name == "lazyEffect") return rule_lazyEffect;
     if (name == "errorPayloadShadowsName") return rule_errorPayloadShadowsName;
+    if (name == "unstableApiUsage") return rule_unstableApiUsage;
+    if (name == "experimentalApiUsage") return rule_experimentalApiUsage;
     return nullptr;
 }
 
@@ -1929,123 +2192,160 @@ static int find_json_key(Str text, int from, Str name) {
     if (q >= text.n || text[q] != ':') return -1;
     return pos;
 }
-static void validate_config(Compiler::Program* prog, TsOptions::ParsedCommandLine* cmd, Str config, Options& opts,
-                            Slice<Ast::Diagnostic*>& out, bool& blocking) {
-    if (!opts.severities) return;
-    Slice<Str> unknown{};
-    for (auto [k, v] : opts.severities->mp) {
-        if (is_known_rule(k) || k == "unusedDirective" || k == "unknownRuleName" || k == "deprecatedRuleName") continue;
-        unknown.push(k);
-    }
-    if (!len(unknown)) return;
-    Slices::sort_func(unknown, [](Str a, Str b) { return Cmp::compare(a, b) < 0; });
-    Severity sev = SeverityWarning;
-    if (auto [v, ok] = opts.severities->get("unknownRuleName"); ok) sev = v;
-    if (severity_off(sev)) return;
-    Ast::SourceFile* sf = nullptr;
-    Str text{};
-    if (cmd && cmd->config_file && cmd->config_file->source_file) {
-        sf = cmd->config_file->source_file;
-        text = sf->text();
-    } else if (config.n) {
-        auto [content, ok] = prog->host()->fs()->read_file(TsPath::RootedFilePath(config));
-        if (ok) text = content;
-    }
-    int ds_at = text.n ? Strings::index(text, "diagnosticSeverity") : -1;
-    for (auto name : unknown) {
-        int pos = text.n && ds_at >= 0 ? find_json_key(text, ds_at, name) : -1;
-        int start = pos >= 0 ? pos : 0;
-        int end = pos >= 0 ? pos + int(name.n) + 2 : 0;
-        Str msg = Str("Unknown Effect diagnostic rule `") + name +
-                  "` in `diagnosticSeverity`. effect(unknownRuleName)";
-        auto m = create(Diagnostics::Message{377134, category_of(sev), arena_copy(msg)});
-        out.push(sf ? Ast::new_diagnostic(sf, Core::TextRange{Core::TextPos{start}, Core::TextPos{end}}, m, nullptr)
-                    : Ast::new_compiler_diagnostic(m, nullptr));
-        if ((sev == SeverityError && !opts.ignore_errors_exit) ||
-            (sev == SeverityWarning && !opts.ignore_warnings_exit) ||
-            ((sev == SeveritySuggestion || sev == SeverityMessage) && !opts.ignore_suggestions_exit))
-            blocking = true;
-    }
-}
+static bool g_initialized;
+static Options g_options;
+static Slice<Ast::Diagnostic*> g_diags;
+static bool g_blocking;
+static Collections::Set<Ast::SourceFile*>* g_done{};
 
-static Slice<Ast::Diagnostic*> run(Compiler::Program* prog, TsOptions::ParsedCommandLine* cmd, Str config,
-                                   bool& blocking) {
-    blocking = false;
-    Options opts = ParseOptions(cmd);
-    if (!opts.present || !opts.diagnostics) return nullptr;
-    if (!cmd || !prog) return nullptr;
+static void collect_for_file(Compiler::Program* prog, Ast::SourceFile* sf) {
+    if (!g_initialized) {
+        g_initialized = true;
+        g_options = ParseOptions(prog && prog->opts.config ? prog->opts.config : nullptr);
+        g_diags = {};
+        g_blocking = false;
+        g_done = Collections::new_set_with_size_hint<Ast::SourceFile*>(16);
+    }
+    if (!g_options.present || !g_options.diagnostics) return;
+    if (!prog || !sf || g_done->has(sf)) return;
+    g_done->add(sf);
     auto* co = prog->options();
-    if (co->no_check == Core::TSTrue || co->list_files_only == Core::TSTrue) return nullptr;
-    prog->bind_source_files();
-    // Make sure the owning checkers exist. They are reused by the ordinary TS pass.
-    prog->checker_pool->create_checkers();
+    if (co->no_check == Core::TSTrue || co->list_files_only == Core::TSTrue) return;
+    if (sf->is_declaration_file || prog->is_source_file_from_external_library(sf)) return;
+    if (prog->skip_type_checking(sf)) return;
+    auto* c = prog->checker_pool->file_associations[sf];
+    if (!c) return;
+    auto& opts = g_options;
+    auto& out = g_diags;
+    Str config = prog->opts.config && prog->opts.config->config_name() != "" ? prog->opts.config->config_name().as_string() : Str{};
     Severity min_visible = SeverityMessage;
     if (opts.include_suggestions == false) min_visible = SeverityWarning;
+    Str base_dir{};
+    if (prog->opts.config && prog->opts.config->config_name() != "")
+        base_dir = TsPath::get_directory_path(prog->opts.config->config_name());
+    auto* file_severities = effective_severities(opts, sf->file_name(), base_dir);
+    Slice<Directive*> dirs = collect_directives(sf->text());
+    DirectiveSet ds;
+    build_directive_set(ds, dirs);
+    bool skip_all = false;
+    for (auto rs : ds.file_level)
+        if (rs.rule == "*") skip_all = true;
+    if (skip_all) return;
+    for (auto& rd : known_rules) {
+        Str name = Str(rd.name, int(strlen(rd.name)));
+        auto fn = rule_function(name);
+        if (!fn) continue;
+        Severity configured = rd.default_severity;
+        if (file_severities) {
+            if (auto [v, ok] = file_severities->get(name); ok) configured = v;
+        }
+        if (severity_off(configured) && !ds_has_enabling(ds, name)) continue;
+        if (!severity_visible(configured, min_visible) && !ds_has_any(ds, name)) continue;
+        if (ds_is_skip_file(ds, name)) continue;
+        Slice<Hit> hits{};
+        HashMap<Ast::Node*, bool> matched = make_map<Ast::Node*, bool>();
+        RuleContext ctx{c, sf, &hits, &matched, &opts};
+        fn(ctx);
+        for (auto& h : hits) {
+            int line = Scanner::get_ecma_line_of_position(sf, h.start);
+            Severity eff = ds_effective(ds, name, line, configured, true);
+            if (severity_off(eff)) continue;
+            if (!severity_visible(eff, min_visible)) continue;
+            auto msg = create(Diagnostics::Message{h.code ? h.code : rd.code, category_of(eff), arena_copy(h.message)});
+            Ast::Diagnostic* d =
+                Ast::new_diagnostic(sf, Core::TextRange{Core::TextPos{h.start}, Core::TextPos{h.end}}, msg, nullptr);
+            out.push(d);
+            auto uses = prog->effect_findings[sf];
+            uses.push(d);
+            prog->effect_findings.set(sf, uses);
+            if (eff == SeverityError && !opts.ignore_errors_exit) g_blocking = true;
+            else if (eff == SeverityWarning && !opts.ignore_warnings_exit) g_blocking = true;
+            else if ((eff == SeveritySuggestion || eff == SeverityMessage) && !opts.ignore_suggestions_exit)
+                g_blocking = true;
+        }
+    }
+    Severity unused_def = SeverityWarning;
+    if (file_severities) {
+        if (auto [v, ok] = file_severities->get("unusedDirective"); ok) unused_def = v;
+    }
+    if (!severity_off(unused_def)) {
+        for (auto d : dirs) {
+            if (!d->next_line) continue;
+            if (ds.used.has(d->line) && ds.used[d->line]) continue;
+            bool all_implemented = true;
+            for (auto rs : d->rules)
+                if (rs.rule != "*" && !rule_function(rs.rule)) all_implemented = false;
+            if (!all_implemented) continue;
+            auto msg = create(Diagnostics::Message{377000, category_of(unused_def),
+                                                   Str("@effect-diagnostics directive has no effect.")});
+            out.push(Ast::new_diagnostic(sf, Core::TextRange{Core::TextPos{d->pos}, Core::TextPos{d->end}}, msg,
+                                         nullptr));
+        }
+    }
+}
 
-    Slice<Ast::Diagnostic*> out{};
-    validate_config(prog, cmd, config, opts, out, blocking);
-    Slice<Ast::SourceFile*> files = prog->get_source_files();
-    for (auto sf : files) {
-        if (!sf || sf->is_declaration_file || prog->is_source_file_from_external_library(sf)) continue;
-        if (prog->skip_type_checking(sf)) continue;
-        Slice<Directive*> dirs = collect_directives(sf->text());
-        DirectiveSet ds;
-        build_directive_set(ds, dirs);
-        bool skip_all = false;
-        for (auto rs : ds.file_level)
-            if (rs.rule == "*") skip_all = true;
-        if (skip_all) continue;
-        auto* c = prog->checker_pool->file_associations[sf];
-        if (!c) continue;
-        // Type queries below use the file's owning checker. Do the ordinary
-        // semantic check first so the checker has its file state established.
-        c->check_source_file(sf, false);
-        for (auto& rd : known_rules) {
-            Str name = Str(rd.name, int(strlen(rd.name)));
-            auto fn = rule_function(name);
-            if (!fn) continue;
-            Severity configured = rd.default_severity;
-            if (opts.severities) {
-                if (auto [v, ok] = opts.severities->get(name); ok) configured = v;
-            }
-            if (severity_off(configured) && !ds_has_enabling(ds, name)) continue;
-            if (!severity_visible(configured, min_visible) && !ds_has_any(ds, name)) continue;
-            if (ds_is_skip_file(ds, name)) continue;
-            Slice<Hit> hits{};
-            HashMap<Ast::Node*, bool> matched = make_map<Ast::Node*, bool>();
-            RuleContext ctx{c, sf, &hits, &matched};
-            fn(ctx);
-            for (auto& h : hits) {
-                int line = Scanner::get_ecma_line_of_position(sf, h.start);
-                Severity eff = ds_effective(ds, name, line, configured, true);
-                if (severity_off(eff)) continue;
-                if (!severity_visible(eff, min_visible)) continue;
-                auto msg = create(Diagnostics::Message{h.code ? h.code : rd.code, category_of(eff), arena_copy(h.message)});
-                out.push(Ast::new_diagnostic(sf, Core::TextRange{Core::TextPos{h.start}, Core::TextPos{h.end}}, msg,
-                                             nullptr));
-                if (eff == SeverityError && !opts.ignore_errors_exit) blocking = true;
-                else if (eff == SeverityWarning && !opts.ignore_warnings_exit) blocking = true;
-                else if ((eff == SeveritySuggestion || eff == SeverityMessage) && !opts.ignore_suggestions_exit)
-                    blocking = true;
-            }
-        }
-        // unused next-line directives
-        Severity unused_def = SeverityWarning;
+static Slice<Ast::Diagnostic*> finish(Compiler::Program* prog, TsOptions::ParsedCommandLine* cmd, Str config,
+                                      bool& blocking) {
+    Slice<Ast::Diagnostic*> out = g_diags;
+    blocking = g_blocking;
+    if (!g_initialized) {
+        g_initialized = true;
+        g_options = ParseOptions(cmd);
+        g_diags = {};
+        g_blocking = false;
+        g_done = Collections::new_set_with_size_hint<Ast::SourceFile*>(16);
+        out = {};
+        blocking = false;
+    }
+    if (g_options.present && g_options.diagnostics) {
+        Options& opts = g_options;
         if (opts.severities) {
-            if (auto [v, ok] = opts.severities->get("unusedDirective"); ok) unused_def = v;
-        }
-        if (!severity_off(unused_def)) {
-            for (auto d : dirs) {
-                if (!d->next_line) continue;
-                if (ds.used.has(d->line) && ds.used[d->line]) continue;
-                auto msg = create(Diagnostics::Message{377000, category_of(unused_def),
-                                                       Str("@effect-diagnostics directive has no effect.")});
-                out.push(Ast::new_diagnostic(sf, Core::TextRange{Core::TextPos{d->pos}, Core::TextPos{d->end}}, msg,
-                                             nullptr));
+            Slice<Str> unknown{};
+            for (auto [k, v] : opts.severities->mp) {
+                if (is_known_rule(k) || k == "unusedDirective" || k == "unknownRuleName" ||
+                    k == "deprecatedRuleName")
+                    continue;
+                unknown.push(k);
+            }
+            if (len(unknown)) {
+                Slices::sort_func(unknown, [](Str a, Str b) { return Cmp::compare(a, b) < 0; });
+                Severity sev = SeverityWarning;
+                if (auto [v, ok] = opts.severities->get("unknownRuleName"); ok) sev = v;
+                if (!severity_off(sev)) {
+                    Ast::SourceFile* csf = nullptr;
+                    Str text{};
+                    if (cmd && cmd->config_file && cmd->config_file->source_file) {
+                        csf = cmd->config_file->source_file;
+                        text = csf->text();
+                    } else if (config.n && prog) {
+                        auto [content, ok] = prog->host()->fs()->read_file(TsPath::RootedFilePath(config));
+                        if (ok) text = content;
+                    }
+                    int ds_at = text.n ? Strings::index(text, "diagnosticSeverity") : -1;
+                    for (auto name : unknown) {
+                        int pos = text.n && ds_at >= 0 ? find_json_key(text, ds_at, name) : -1;
+                        int st = pos >= 0 ? pos : 0;
+                        int en = pos >= 0 ? pos + int(name.n) + 2 : 0;
+                        Str msg = Str("Unknown Effect diagnostic rule `") + name +
+                                  "` in `diagnosticSeverity`. effect(unknownRuleName)";
+                        auto m = create(Diagnostics::Message{377134, category_of(sev), arena_copy(msg)});
+                        out.push(csf ? Ast::new_diagnostic(csf, Core::TextRange{Core::TextPos{st}, Core::TextPos{en}}, m,
+                                                           nullptr)
+                                     : Ast::new_compiler_diagnostic(m, nullptr));
+                        if ((sev == SeverityError && !opts.ignore_errors_exit) ||
+                            (sev == SeverityWarning && !opts.ignore_warnings_exit) ||
+                            ((sev == SeveritySuggestion || sev == SeverityMessage) && !opts.ignore_suggestions_exit))
+                            blocking = true;
+                    }
+                }
             }
         }
     }
+    // Reset for the next top-level invocation (watch mode).
+    g_initialized = false;
+    g_diags = {};
+    g_blocking = false;
+    g_done = {};
     return out;
 }
-
 } // namespace EffectNative

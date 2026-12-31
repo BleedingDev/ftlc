@@ -3,6 +3,11 @@
 // Based on Microsoft TypeScript, Copyright (c) Microsoft Corporation, licensed under Apache-2.0.
 // Translated to C++ and modified by Rysana, Inc. in 2026. See NOTICE.md.
 
+#ifdef FTL_EFFECT_NATIVE
+namespace EffectNative {
+void collect_for_file(Compiler::Program* program, Ast::SourceFile* source_file);
+}
+#endif
 namespace Compiler {
 bool Program::source_file_may_be_emitted(Ast::SourceFile* source_file) {
     auto options = this->options();
@@ -754,6 +759,9 @@ Slice<Ast::Diagnostic*> Program::with_bind_diagnostics(Ast::SourceFile* source_f
     if (auto is_check_js = is_js && Ast::is_check_js_enabled_for_file(source_file, compiler_options))
         diags.push_all(source_file->jsdoc_diagnostics());
     auto [filtered, directives_by_line] = get_diagnostics_with_preceding_directives(source_file, diags);
+#ifdef FTL_EFFECT_NATIVE
+    EffectNative::collect_for_file(this, source_file);
+#endif
 #if defined(FTL_EFFECT) || defined(FTL_EFFECT_NATIVE)
     if (len(source_file->comment_directives) && effect_findings.has(source_file)) {
         auto used = get_diagnostics_with_preceding_directives(source_file, effect_findings[source_file]).b;
