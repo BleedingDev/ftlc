@@ -6657,77 +6657,6 @@ static void rule_promiseInEffect(RuleContext& ctx, bool any) {
 }
 static void rule_promiseAllInEffect(RuleContext& ctx) { rule_promiseInEffect(ctx, false); }
 static void rule_promiseRaceInEffect(RuleContext& ctx) { rule_promiseInEffect(ctx, true); }
-static void rule_provideLayerSucceedToProvideService(RuleContext& ctx) {
-    if (!is_effect_v4(ctx.c)) return;
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (auto& st : steps) {
-            if (!is_effect_api2(ctx.c, st.callee, "provide") || len(st.args) != 1) continue;
-            auto arg = skip_parens(st.args[0]);
-            if (!arg || arg->kind != Ast::KindCallExpression) continue;
-            auto inner = arg->as_call_expression();
-            if (!is_effect_module_api(ctx.c, inner->expression, "Layer", "succeed")) continue;
-            add_hit(ctx, st.callee,
-                    "`Effect.provideService` provides this inline single-service layer directly. "
-                    "effect(provideLayerSucceedToProvideService)",
-                    377124);
-        }
-    }
-}
-static void rule_provideMergeAllToArray(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        Ast::Node* subject = nullptr;
-        auto steps = flows_at(ctx.c, node, subject);
-        for (auto& st : steps) {
-            if (!is_effect_api2(ctx.c, st.callee, "provide") || len(st.args) != 1) continue;
-            auto arg = skip_parens(st.args[0]);
-            if (!arg || arg->kind != Ast::KindCallExpression) continue;
-            auto inner = arg->as_call_expression();
-            if (!is_effect_module_api(ctx.c, inner->expression, "Layer", "mergeAll")) continue;
-            add_hit(ctx, arg,
-                    "Effect.provide accepts an array of layers and merges them itself; pass the layers as an array "
-                    "instead of wrapping them in Layer.mergeAll. effect(provideMergeAllToArray)",
-                    377161);
-        }
-    }
-}
-static bool is_sleep_flow(Checker::Checker* c, Ast::Node* node) {
-    auto n = skip_parens(node);
-    if (!n) return false;
-    if (n->kind == Ast::KindCallExpression) {
-        auto call = n->as_call_expression();
-        if (is_effect_api2(c, call->expression, "sleep")) return true;
-        Ast::Node* subject = nullptr;
-        Slice<FlowStep> steps{};
-        collect_flow_steps(c, n, steps, subject, 0);
-        if (len(steps) > 0 && subject && subject->kind == Ast::KindCallExpression) {
-            auto sc = subject->as_call_expression();
-            if (is_effect_api2(c, sc->expression, "sleep")) return true;
-        }
-    }
-    return false;
-}
-static void rule_raceFirstWithSleepToTimeout(RuleContext& ctx) {
-    if (!is_effect_v4(ctx.c)) return;
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        auto call = node->as_call_expression();
-        if (!is_effect_api2(ctx.c, call->expression, "raceFirst")) continue;
-        if (!call->arguments || len(call->arguments->nodes) != 2) continue;
-        int sleeps = 0;
-        for (auto a : call->arguments->nodes)
-            if (is_sleep_flow(ctx.c, a)) sleeps++;
-        if (sleeps != 1) continue;
-        add_hit(ctx, call->expression,
-                "This Effect first-completion race has exactly one sleep- or delay-based timer arm. "
-                "`Effect.timeoutOrElse` expresses the timeout and fallback directly. "
-                "effect(raceFirstWithSleepToTimeout)",
-                377121);
-    }
-}
 static void collect_generator_yields(Ast::Node* gen_body, Slice<Ast::Node*>& yields) {
     walk(gen_body, [&](Ast::Node* n) {
         if (n != gen_body && Ast::is_function_like(n)) return;
@@ -10665,6 +10594,132 @@ static void rule_mapSomeToAsSome(RuleContext& ctx) {
         }
     }
 }
+
+static void rule_provideMergeAllToArray(RuleContext& ctx) {
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (auto& step : flow.steps) {
+            if (len(step.args) == 0) continue;
+            auto argument = step.args[0];
+            auto merge_all = skip_parens(argument);
+            if (!merge_all || merge_all->kind != Ast::KindCallExpression) continue;
+            auto mc = merge_all->as_call_expression();
+            if (mc->question_dot_token) continue;
+            if (!mc->arguments || len(mc->arguments->nodes) == 0) continue;
+            if (!is_effect_api2(ctx.c, step.callee, "provide")) continue;
+            if (!is_effect_module_api(ctx.c, mc->expression, "Layer", "mergeAll")) continue;
+            add_hit(ctx, merge_all,
+                    "Effect.provide accepts an array of layers and merges them itself; pass the layers as an array "
+                    "instead of wrapping them in Layer.mergeAll. effect(provideMergeAllToArray)",
+                    377161);
+        }
+    }
+}
+
+static bool rft_timer_trailing(Checker::Checker* c, Slice<PFlowStep> steps, int from) {
+    for (int j = from; j < len(steps); ++j) {
+        auto callee = steps[j].callee;
+        if (!is_effect_api2(c, callee, "flatMap") && !is_effect_api2(c, callee, "andThen") &&
+            !is_effect_api2(c, callee, "as") && !is_effect_api2(c, callee, "map"))
+            return false;
+    }
+    return true;
+}
+static bool rft_is_timer_steps(Checker::Checker* c, Slice<PFlowStep> steps) {
+    if (len(steps) == 0) return false;
+    for (int i = 0; i < len(steps); ++i) {
+        auto callee = steps[i].callee;
+        if (is_effect_api2(c, callee, "sleep")) return i == 0 && rft_timer_trailing(c, steps, i + 1);
+        if (is_effect_api2(c, callee, "delay")) return rft_timer_trailing(c, steps, i + 1);
+    }
+    return false;
+}
+static PFlow* rft_flow_at(Slice<PFlow>& flows, Ast::Node* node) {
+    node = skip_parens(node);
+    if (!node) return nullptr;
+    for (auto& f : flows)
+        if (f.node == node) return &f;
+    return nullptr;
+}
+static void rule_raceFirstWithSleepToTimeout(RuleContext& ctx) {
+    if (!is_effect_v4(ctx.c)) return;
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (int i = 0; i < len(flow.steps); ++i) {
+            auto& step = flow.steps[i];
+            bool left_timer = false;
+            bool right_timer = false;
+            if (is_effect_api2(ctx.c, step.callee, "raceFirst")) {
+                if (len(step.args) != 1) continue;
+                Slice<PFlowStep> prefix{};
+                for (int j = 0; j < i; ++j) prefix.push(flow.steps[j]);
+                left_timer = rft_is_timer_steps(ctx.c, prefix);
+                auto* right_flow = rft_flow_at(flows, step.args[0]);
+                right_timer = right_flow && rft_is_timer_steps(ctx.c, right_flow->steps);
+            } else if (is_effect_api2(ctx.c, step.callee, "raceAllFirst")) {
+                if (len(step.args) != 0) continue;
+                auto array = skip_parens(flow.subject);
+                if (!array || array->kind != Ast::KindArrayLiteralExpression) continue;
+                auto al = array->as_array_literal_expression();
+                if (!al->elements || len(al->elements->nodes) != 2) continue;
+                auto elements = al->elements->nodes;
+                auto* left_flow = rft_flow_at(flows, elements[0]);
+                auto* right_flow = rft_flow_at(flows, elements[1]);
+                left_timer = left_flow && rft_is_timer_steps(ctx.c, left_flow->steps);
+                right_timer = right_flow && rft_is_timer_steps(ctx.c, right_flow->steps);
+            } else {
+                continue;
+            }
+            if (left_timer == right_timer) continue;
+            add_hit(ctx, step.callee,
+                    "This Effect first-completion race has exactly one sleep- or delay-based timer arm. "
+                    "`Effect.timeoutOrElse` expresses the timeout and fallback directly. "
+                    "effect(raceFirstWithSleepToTimeout)",
+                    377121);
+        }
+    }
+}
+
+static void rule_provideLayerSucceedToProvideService(RuleContext& ctx) {
+    if (!is_effect_v4(ctx.c)) return;
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        for (int i = 0; i < len(flow.steps); ++i) {
+            auto& step = flow.steps[i];
+            if (len(step.args) != 1 || !is_effect_api2(ctx.c, step.callee, "provide")) continue;
+            auto arg = skip_parens(step.args[0]);
+            if (!arg) continue;
+            PFlow* layer_flow = nullptr;
+            for (auto& f : flows)
+                if (f.node == arg) {
+                    layer_flow = &f;
+                    break;
+                }
+            if (!layer_flow || len(layer_flow->steps) != 1) continue;
+            auto& layer_step = layer_flow->steps[0];
+            if (len(layer_step.args) != 1) continue;
+            const char* replacement = nullptr;
+            if (is_effect_module_api(ctx.c, layer_step.callee, "Layer", "succeed"))
+                replacement = "provideService";
+            else if (is_effect_module_api(ctx.c, layer_step.callee, "Layer", "effect"))
+                replacement = "provideServiceEffect";
+            else
+                continue;
+            auto service = layer_step.args[0];
+            auto service_t = type_at_node(ctx.c, service);
+            ServiceParts sp{};
+            if (!service_t || (!service_type(ctx.c, service_t, sp) && !context_tag(ctx.c, service_t, sp)))
+                continue;
+            Str msg = Str("`Effect.") + sstr(replacement) +
+                      "` provides this inline single-service layer directly. "
+                      "effect(provideLayerSucceedToProvideService)";
+            add_hit(ctx, step.callee, msg, 377124);
+        }
+    }
+}
+
+
+
 
 
 
