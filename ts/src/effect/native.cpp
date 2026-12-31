@@ -669,6 +669,7 @@ static bool strict_effect_type(Checker::Checker* c, Checker::Type* t, EffectPart
     if (!sym || sym->name() != "Effect") return false;
     return effect_type(c, t, out);
 }
+static bool is_effect_v4(Checker::Checker* c);
 static Checker::Type* type_at_node(Checker::Checker* c, Ast::Node* node) {
     if (!c || !node) return nullptr;
     if (Ast::is_type_node(node)) return c->get_type_from_type_node(node);
@@ -4233,24 +4234,55 @@ static void rule_schemaNumber(RuleContext& ctx) {
     }
 }
 
+static Str node_text_trimmed(Ast::SourceFile* sf, Ast::Node* node) {
+    if (!sf || !node) return {};
+    int st = error_start(sf, node);
+    int en = error_end(sf, node);
+    return sf->text().sub(st, en);
+}
 static void rule_serviceNotAsClass(RuleContext& ctx) {
+    if (!is_effect_v4(ctx.c)) return;
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindVariableDeclaration) continue;
         auto vd = node->as_variable_declaration();
         if (!vd->initializer || vd->initializer->kind != Ast::KindCallExpression) continue;
         auto call = vd->initializer->as_call_expression();
-        if (!call->expression || call->expression->kind != Ast::KindPropertyAccessExpression) continue;
-        auto pa = call->expression->as_property_access_expression();
-        if (!pa->name() || pa->name()->text() != "Service") continue;
+        if (!call->type_arguments || !len(call->type_arguments->nodes)) continue;
+        auto pp = node->parent;
+        if (!pp || pp->kind != Ast::KindVariableDeclarationList) continue;
+        if (!(pp->flags & Ast::NodeFlagsConst)) continue;
         if (!is_effect_module_api(ctx.c, call->expression, "Context", "Service")) continue;
-        add_hit(ctx, call->expression,
-                "`Context.Service` is assigned to a variable here, but this API is intended for a class declaration "
-                "shape such as `class Preview extends Context.Service<Preview, { port: number }>()(\"Preview\") {}`. "
-                "effect(serviceNotAsClass)",
-                377056);
+        Str var_name = vd->name() ? node_text_trimmed(ctx.sf, vd->name()) : Str{};
+        Strings::Builder targs;
+        for (int i = 0; i < len(call->type_arguments->nodes); ++i) {
+            if (i) targs.write_string(sstr(", "));
+            targs.write_string(node_text_trimmed(ctx.sf, call->type_arguments->nodes[i]));
+        }
+        Strings::Builder args;
+        if (call->arguments)
+            for (int i = 0; i < len(call->arguments->nodes); ++i) {
+                if (i) args.write_string(sstr(", "));
+                args.write_string(node_text_trimmed(ctx.sf, call->arguments->nodes[i]));
+            }
+        Str args_text = copy_str(args.view());
+        Strings::Builder b;
+        b.write_string(sstr("`Context.Service` is assigned to a variable here, but this API is intended for a class "
+                            "declaration shape such as `class "));
+        b.write_string(var_name);
+        b.write_string(sstr(" extends Context.Service<"));
+        b.write_string(var_name);
+        b.write_string(sstr(", "));
+        b.write_string(copy_str(targs.view()));
+        b.write_string(sstr(">()"));
+        if (args_text.n) {
+            b.write_string(sstr("("));
+            b.write_string(args_text);
+            b.write_string(sstr(")"));
+        }
+        b.write_string(sstr(" {}`. effect(serviceNotAsClass)"));
+        add_hit(ctx, vd->initializer, copy_str(b.view()), 377056);
     }
 }
-
 static void rule_strictEffectProvide(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
@@ -4278,6 +4310,21 @@ static void rule_strictEffectProvide(RuleContext& ctx) {
                                                 "runCallback"};
                 for (auto r : runners)
                     if (is_effect_api2(ctx.c, steps[i + 1].callee, r)) entry = true;
+            }
+            if (!entry && node) {
+                Ast::Node* up = node;
+                while (up && up->parent) {
+                    auto par = up->parent;
+                    if (par->kind == Ast::KindParenthesizedExpression) { up = par; continue; }
+                    if (par->kind == Ast::KindCallExpression) {
+                        auto pcall = par->as_call_expression();
+                        if (pcall->expression) {
+                            for (auto r : {"runPromise", "runSync", "runFork", "runPromiseExit", "runSyncExit", "runCallback"})
+                                if (is_effect_api2(ctx.c, pcall->expression, r)) entry = true;
+                        }
+                    }
+                    break;
+                }
             }
             if (entry) continue;
             Ast::Node* loc = st.call ? st.call : st.callee;
@@ -4974,7 +5021,74 @@ static void rule_suspendFailToFailSync(RuleContext& ctx) {
                 377163);
     }
 }
+static bool node_references_symbol(Checker::Checker* c, Ast::Node* node, Ast::Symbol* sym) {
+    if (!node || !sym) return false;
+    bool found = false;
+    walk(node, [&](Ast::Node* n) {
+        if (found) return;
+        if (n->kind == Ast::KindIdentifier) {
+            auto s = c->get_symbol_at_location(n);
+            if (s && same_symbol(c, s, sym)) found = true;
+        }
+    });
+    return found;
+}
+static bool catch_handler_ignores_error(Checker::Checker* c, Ast::Node* handler) {
+    handler = skip_parens(handler);
+    if (!handler || handler->kind != Ast::KindArrowFunction) return false;
+    if (Ast::has_syntactic_modifier(handler, Ast::ModifierFlagsAsync)) return false;
+    if (len(handler->type_parameters())) return false;
+    auto params = handler->parameters();
+    if (!len(params)) return true;
+    if (len(params) != 1) return false;
+    auto pd = params[0]->kind == Ast::KindParameter ? params[0]->as_parameter_declaration() : nullptr;
+    if (!pd || !pd->name() || pd->name()->kind != Ast::KindIdentifier || pd->dot_dot_dot_token || pd->initializer)
+        return false;
+    auto sym = c->get_symbol_at_location(pd->name());
+    if (!sym) return false;
+    auto body = handler->body();
+    return body && !node_references_symbol(c, body, sym) && !node_references_symbol(c, pd->type, sym);
+}
+static bool catch_handler_returns_succeed_none(Checker::Checker* c, Ast::Node* handler) {
+    handler = skip_parens(handler);
+    if (!handler) return false;
+    auto expr = handler->body();
+    if (!expr) return false;
+    if (expr->kind == Ast::KindBlock) {
+        auto stmts = expr->as_block()->statements;
+        if (!stmts || len(stmts->nodes) != 1 || stmts->nodes[0]->kind != Ast::KindReturnStatement) return false;
+        expr = stmts->nodes[0]->as_return_statement()->expression;
+    }
+    expr = skip_parens(expr);
+    if (!expr) return false;
+    if (is_effect_api2(c, expr, "succeedNone")) return true;
+    if (expr->kind != Ast::KindCallExpression) return false;
+    auto call = expr->as_call_expression();
+    if (is_effect_api2(c, call->expression, "succeed") && call->arguments && len(call->arguments->nodes) == 1) {
+        auto arg = skip_parens(call->arguments->nodes[0]);
+        if (arg && arg->kind == Ast::KindCallExpression) {
+            auto ec = arg->as_call_expression();
+            if (is_option_api(c, ec->expression, "none")) return true;
+        }
+    }
+    return false;
+}
+static bool timeout_error_excluded(Checker::Checker* c, Checker::Type* err) {
+    if (!err) return false;
+    if (err->flags() & Checker::TypeFlagsNever) return true;
+    for (auto m : union_members(err)) {
+        auto tag = c->get_type_of_property_of_type(m, "_tag");
+        if (!tag) return false;
+        for (auto v : union_members(tag)) {
+            if (!(v->flags() & Checker::TypeFlagsStringLiteral)) return false;
+            auto lit = v->as_literal_type();
+            if (!lit || !lit->value.is<Str>() || as<Str>(lit->value) != "TimeoutError") return false;
+        }
+    }
+    return true;
+}
 static void rule_timeoutCatchTagToTimeoutOrElse(RuleContext& ctx) {
+    if (!is_effect_v4(ctx.c)) return;
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
         Ast::Node* subject = nullptr;
@@ -4984,12 +5098,40 @@ static void rule_timeoutCatchTagToTimeoutOrElse(RuleContext& ctx) {
             if (!is_effect_api2(ctx.c, st.callee, "catchTag") || len(st.args) != 2) continue;
             auto tag = skip_parens(st.args[0]);
             if (!tag || tag->kind != Ast::KindStringLiteral || tag->text() != "TimeoutError") continue;
-            bool option = false;
-            bool is_timeout = is_effect_api2(ctx.c, steps[i - 1].callee, "timeout");
-            if (!is_timeout && i >= 2 && is_effect_api2(ctx.c, steps[i - 1].callee, "asSome") &&
-                is_effect_api2(ctx.c, steps[i - 2].callee, "timeout"))
+            bool option = false, is_timeout = false;
+            int timeout_idx = i - 1;
+            if (is_effect_api2(ctx.c, steps[i - 1].callee, "timeout")) {
+                is_timeout = true;
+            } else if (i >= 2 && is_effect_api2(ctx.c, steps[i - 1].callee, "asSome") &&
+                       is_effect_api2(ctx.c, steps[i - 2].callee, "timeout")) {
                 option = true;
-            if (!is_timeout && !option) continue;
+                is_timeout = true;
+                timeout_idx = i - 2;
+            } else if (i >= 2 && is_effect_api2(ctx.c, steps[i - 1].callee, "map") &&
+                       len(steps[i - 1].args) == 1 && is_option_api(ctx.c, steps[i - 1].args[0], "some") &&
+                       is_effect_api2(ctx.c, steps[i - 2].callee, "timeout")) {
+                option = true;
+                is_timeout = true;
+                timeout_idx = i - 2;
+            }
+            if (!is_timeout) continue;
+            // Explicit type arguments on later steps block the fix.
+            bool has_type_args = false;
+            for (int j = timeout_idx; j <= i; ++j)
+                if (step_has_explicit_type_args(steps[j])) has_type_args = true;
+            if (has_type_args) continue;
+            auto handler = skip_parens(st.args[1]);
+            if (!catch_handler_ignores_error(ctx.c, handler)) continue;
+            if (option && !catch_handler_returns_succeed_none(ctx.c, handler)) continue;
+            Checker::Type* input_type = timeout_idx == 0 ? type_at_node(ctx.c, subject)
+                                                         : (steps[timeout_idx - 1].call
+                                                                ? type_at_node(ctx.c, steps[timeout_idx - 1].call)
+                                                                : nullptr);
+            EffectParts inp{};
+            if (!input_type || !strict_effect_type(ctx.c, input_type, inp)) continue;
+            if (!timeout_error_excluded(ctx.c, inp.e)) continue;
+            auto& timeout_step = steps[timeout_idx];
+            if (len(timeout_step.args) != 1) continue;
             add_hit(ctx, st.callee,
                     option ? sstr("Use `Effect.timeoutOption` to handle this timeout directly. "
                                   "effect(timeoutCatchTagToTimeoutOrElse)")
@@ -5504,23 +5646,36 @@ static void rule_anyUnknownInErrorContext(RuleContext& ctx) {
         int end;
     };
     Slice<MatchEntry> matches{};
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (Ast::is_type_node(node)) continue;
-        if (node->kind == Ast::KindTypeAliasDeclaration || node->kind == Ast::KindInterfaceDeclaration) continue;
+    // Match the reference rule's stack traversal: skipped declarations take their
+    // whole subtree with them, so an explicitly Effect/Layer-typed variable does
+    // not expose Effect calls inside its initializer to this rule.
+    Func<void(Ast::Node*)> visit;
+    visit = [&](Ast::Node* node) {
+        if (!node) return;
+        if (Ast::is_type_node(node)) {
+            if (Ast::is_expression_with_type_arguments_in_class_extends_clause(node)) {
+                if (auto expr = node->as_expression_with_type_arguments()->expression) visit(expr);
+            }
+            return;
+        }
+        if (node->kind == Ast::KindTypeAliasDeclaration || node->kind == Ast::KindInterfaceDeclaration) return;
         if (node->kind == Ast::KindAsExpression) {
             auto as = node->as_as_expression();
-            if (as->type && as->type->kind == Ast::KindAnyKeyword) continue;
+            if (as->type && as->type->kind == Ast::KindAnyKeyword) return;
         }
-        if (node->kind == Ast::KindParenthesizedExpression || node->kind == Ast::KindSatisfiesExpression) continue;
+        if (node->kind == Ast::KindParenthesizedExpression || node->kind == Ast::KindSatisfiesExpression) {
+            node->for_each_child([&](Ast::Node* child) -> bool { visit(child); return false; });
+            return;
+        }
         if (node->kind == Ast::KindIdentifier && node->parent && node->parent->name() == node) {
             auto pk = node->parent->kind;
             if (pk == Ast::KindVariableDeclaration || pk == Ast::KindParameter ||
                 pk == Ast::KindPropertyDeclaration || pk == Ast::KindPropertyAssignment ||
                 pk == Ast::KindShorthandPropertyAssignment)
-                continue;
+                return;
             if (pk == Ast::KindPropertyAccessExpression &&
                 !Ast::is_part_of_type_node(node->parent))
-                continue;
+                return;
         }
         if (node->kind == Ast::KindParameter || node->kind == Ast::KindPropertyDeclaration ||
             node->kind == Ast::KindVariableDeclaration) {
@@ -5532,7 +5687,7 @@ static void rule_anyUnknownInErrorContext(RuleContext& ctx) {
                 auto t = ctx.c->get_type_from_type_node(tn);
                 EffectParts ep;
                 LayerParts lp;
-                if (t && (strict_effect_type(ctx.c, t, ep) || layer_type(ctx.c, t, lp))) continue;
+                if (t && (strict_effect_type(ctx.c, t, ep) || layer_type(ctx.c, t, lp))) return;
             }
         }
         EffectParts eff{};
@@ -5552,13 +5707,19 @@ static void rule_anyUnknownInErrorContext(RuleContext& ctx) {
         Checker::Type* r_type = nullptr;
         if (has_eff) { e_type = eff.e; r_type = eff.r; }
         else if (has_lay) { e_type = lay.e; r_type = lay.r_in; }
-        if (!e_type || !r_type) continue;
+        if (!e_type || !r_type) {
+            node->for_each_child([&](Ast::Node* child) -> bool { visit(child); return false; });
+            return;
+        }
         int rf = 0, ef = 0;
         if (r_type->flags() & Checker::TypeFlagsAny) rf = 1;
         else if (r_type->flags() & Checker::TypeFlagsUnknown) rf = 2;
         if (e_type->flags() & Checker::TypeFlagsAny) ef = 1;
         else if (e_type->flags() & Checker::TypeFlagsUnknown) ef = 2;
-        if (!rf && !ef) continue;
+        if (!rf && !ef) {
+            node->for_each_child([&](Ast::Node* child) -> bool { visit(child); return false; });
+            return;
+        }
         bool has_r = rf != 0, has_e = ef != 0;
         Strings::Builder msg;
         msg.write_string(sstr("This has "));
@@ -5579,7 +5740,9 @@ static void rule_anyUnknownInErrorContext(RuleContext& ctx) {
             msg.write_string(sstr("\nHaving an unknown or any error type is not useful. Consider instead using specific error types baked by Data.TaggedError for example."));
         msg.write_string(sstr(" effect(anyUnknownInErrorContext)"));
         matches.push(MatchEntry{node, copy_str(msg.view()), rf, ef, error_start(ctx.sf, node), error_end(ctx.sf, node)});
-    }
+        node->for_each_child([&](Ast::Node* child) -> bool { visit(child); return false; });
+    };
+    ctx.sf->as_node()->for_each_child([&](Ast::Node* child) -> bool { visit(child); return false; });
     for (int i = 0; i < len(matches); ++i) {
         bool covered = false;
         for (int j = 0; j < len(matches); ++j) {
@@ -6652,31 +6815,14 @@ static bool has_expect_leaking_comment(RuleContext& ctx, Ast::Node* report_node,
     if (!Strings::contains(comment, "@effect-expect-leaking")) return false;
     return Strings::contains(comment, name);
 }
-static bool append_unique_type(Checker::Checker* c, Slice<LeakedLeak>& memory, Checker::Type* t) {
-    if (!t) return false;
-    if (t->flags() & Checker::TypeFlagsUnion) {
-        for (auto m : t->types())
-            if (!append_unique_type(c, memory, m)) return false;
-        return true;
-    }
-    if (t->flags() & Checker::TypeFlagsNever) return false;
-    if (type_is_scope(c, t)) return false;
-    Str key = c->type_to_string(t);
-    for (auto& e : memory) {
-        if (e.key == key) return true;
-        if (c->is_type_assignable_to(e.type, t) && c->is_type_assignable_to(t, e.type)) return true;
-    }
-    memory.push(LeakedLeak{key, t});
-    return true;
-}
 static Slice<Checker::Type*> parse_leaked_requirements(RuleContext& ctx, Checker::Type* shape) {
     Slice<Checker::Type*> out{};
     if (!shape) return out;
     auto props = ctx.c->get_properties_of_type(shape);
     if (!len(props)) return out;
-    Slice<LeakedLeak> memory{};
+    Slice<Checker::Type*> memory{};
     bool shared_init = false;
-    Slice<Str> shared{};
+    Slice<int> shared{};
     int effect_members = 0;
     for (auto prop : props) {
         auto pt = ctx.c->get_type_of_symbol(prop);
@@ -6694,41 +6840,64 @@ static Slice<Checker::Type*> parse_leaked_requirements(RuleContext& ctx, Checker
         }
         if (!r_type) continue;
         effect_members++;
-        Slice<Str> keys{};
-        Slice<Checker::Type*> members = union_members(r_type);
-        for (auto m : members) {
-            if (!m || (m->flags() & Checker::TypeFlagsNever) || type_is_scope(ctx.c, m)) continue;
-            Str key = ctx.c->type_to_string(m);
+        Slice<int> ids{};
+        Slice<Checker::Type*> work{};
+        for (auto m : union_members(r_type)) work.push(m);
+        while (len(work)) {
+            auto m = work[len(work) - 1];
+            work.pop();
+            if (!m) continue;
+            if (m->flags() & Checker::TypeFlagsUnion) {
+                for (auto mm : m->types()) work.push(mm);
+                continue;
+            }
+            if (m->flags() & Checker::TypeFlagsConditional) {
+                Checker::Checker* mc = m->checker;
+                if (mc) {
+                    auto true_type = mc->get_reduced_type(mc->get_true_type_from_conditional_type(m));
+                    auto false_type = mc->get_reduced_type(mc->get_false_type_from_conditional_type(m));
+                    if (true_type && false_type && (true_type->flags() & Checker::TypeFlagsNever) &&
+                        (false_type->flags() & Checker::TypeFlagsNever))
+                        continue;
+                }
+            }
+            if ((m->flags() & Checker::TypeFlagsNever) || type_is_scope(ctx.c, m)) continue;
+            int found = -1;
+            for (int k = 0; k < len(memory); ++k) {
+                auto known = memory[k];
+                if (ctx.c->is_type_assignable_to(known, m) && ctx.c->is_type_assignable_to(m, known)) {
+                    found = k;
+                    break;
+                }
+            }
+            if (found < 0) {
+                found = len(memory);
+                memory.push(m);
+            }
             bool dup = false;
-            for (auto k : keys) if (k == key) { dup = true; break; }
-            if (!dup) keys.push(key);
-            // record in memory
-            bool found = false;
-            for (auto& e : memory) if (e.key == key) { found = true; break; }
-            if (!found) memory.push(LeakedLeak{key, m});
+            for (auto id : ids) if (id == found) { dup = true; break; }
+            if (!dup) ids.push(found);
         }
         if (!shared_init) {
-            shared = keys;
+            shared = ids;
             shared_init = true;
         } else {
-            Slice<Str> next{};
-            for (auto k : shared) {
+            Slice<int> next{};
+            for (auto id : shared) {
                 bool in = false;
-                for (auto k2 : keys) if (k == k2) { in = true; break; }
-                if (in) next.push(k);
+                for (auto id2 : ids) if (id == id2) { in = true; break; }
+                if (in) next.push(id);
             }
             shared = next;
             if (!len(shared)) return out;
         }
     }
     if (!shared_init || !len(shared) || effect_members < 2) return out;
-    for (auto k : shared) {
-        for (auto& e : memory) {
-            if (e.key == k) {
-                if (!has_leakable_annotation(ctx.c, e.type)) out.push(e.type);
-                break;
-            }
-        }
+    for (auto id : shared) {
+        if (id < 0 || id >= len(memory)) continue;
+        auto t = memory[id];
+        if (has_leakable_annotation(ctx.c, t)) continue;
+        out.push(t);
     }
     return out;
 }
@@ -6889,6 +7058,36 @@ static void rule_missingPipeableSignature(RuleContext& ctx) {
     }
 }
 
+static bool is_narrowable_reference(Ast::Node* node) {
+    if (!node) return false;
+    switch (node->kind) {
+        case Ast::KindIdentifier:
+        case Ast::KindThisKeyword:
+        case Ast::KindSuperKeyword:
+        case Ast::KindMetaProperty: return true;
+        case Ast::KindPropertyAccessExpression:
+            return is_narrowable_reference(node->as_property_access_expression()->expression);
+        case Ast::KindParenthesizedExpression:
+            return is_narrowable_reference(node->as_parenthesized_expression()->expression);
+        case Ast::KindNonNullExpression:
+            return is_narrowable_reference(node->as_non_null_expression()->expression);
+        case Ast::KindElementAccessExpression: {
+            auto ea = node->as_element_access_expression();
+            if (!ea->argument_expression) return false;
+            return Ast::is_string_or_numeric_literal_like(ea->argument_expression) ||
+                   (Ast::is_entity_name_expression(ea->argument_expression) &&
+                    is_narrowable_reference(ea->expression));
+        }
+        case Ast::KindBinaryExpression: {
+            auto b = node->as_binary_expression();
+            if (!b->operator_token) return false;
+            if (b->operator_token->kind == Ast::KindCommaToken) return is_narrowable_reference(b->right);
+            return Ast::is_assignment_operator(b->operator_token->kind) &&
+                   Ast::is_left_hand_side_expression(b->left);
+        }
+        default: return false;
+    }
+}
 static bool is_safely_pipeable_callee(Checker::Checker* c, Ast::Node* callee) {
     if (!callee) return false;
     if (callee->kind == Ast::KindCallExpression || callee->kind == Ast::KindArrowFunction ||
@@ -7022,6 +7221,13 @@ static void rule_missedPipeableOpportunity(RuleContext& ctx) {
         if (out_type && len(ctx.c->get_signatures_of_type(out_type, Checker::SignatureKindCall))) continue;
         auto st = type_at_node(ctx.c, subject);
         if (!st || !pipe_accepts_functions(ctx.c, st, len(chain))) continue;
+        // If the innermost step calls a type predicate on a narrowable reference, skip:
+        // piping would lose control-flow narrowing.
+        auto inner_call_node = chain[len(chain) - 1];
+        if (inner_call_node && is_narrowable_reference(subject)) {
+            auto sig = ctx.c->get_resolved_signature(inner_call_node, nullptr, Checker::CheckModeNormal);
+            if (sig && ctx.c->get_type_predicate_of_signature(sig)) continue;
+        }
         Str subject_text = ctx.sf->text().sub(error_start(ctx.sf, subject), error_end(ctx.sf, subject));
         Strings::Builder b;
         b.write_string(sstr("This nested call structure has a pipeable form. `"));
