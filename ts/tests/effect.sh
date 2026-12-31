@@ -62,6 +62,17 @@ compare_build
 compare --noEmit --incremental
 compare --noEmit --incremental
 grep -q 'error TS377001:' got
+# An inherited policy edit must invalidate a green or red cached result even
+# when no source file or public type signature changed.
+mv base.json saved.json
+sed 's/"floatingEffect":"error"/"floatingEffect":"suggestion"/' saved.json > base.json
+compare --noEmit --incremental
+test "$ftl_status" = 0
+grep -q 'suggestion TS377001:' got
+mv saved.json base.json
+compare --noEmit --incremental
+test "$ftl_status" = 2
+grep -q 'error TS377001:' got
 write 'export const ok = Effect.succeed(42);'
 compare --noEmit --incremental
 test ! -s got
