@@ -1459,6 +1459,11 @@ static void rule_unnecessaryEffectGen(RuleContext& ctx) {
         if (!expr || expr->kind != Ast::KindYieldExpression) continue;
         auto y = expr->as_yield_expression();
         if (!y->asterisk_token || !y->expression) continue;
+        bool nested_yield = false;
+        walk(y->expression, [&](Ast::Node* n) {
+            if (n != y->expression && n->kind == Ast::KindYieldExpression) nested_yield = true;
+        });
+        if (nested_yield) continue;
         add_hit(ctx, node, "This Effect.gen contains a single return statement. effect(unnecessaryEffectGen)", 377017);
     }
 }
