@@ -48,6 +48,25 @@ can suppress them. The checkers target different TypeScript versions and may res
 different programs. An unmappable finding or a missing library fails the check. This does
 not implement a general plugin host or change `--showConfig`.
 
+### Standalone native C++ build (macOS arm64)
+
+For a build that carries the Effect rule implementation itself, with no Rust provider,
+dylib, subprocess or secondary checker, from `ts` with FTLC 0.5.9:
+
+```sh
+ftlc -w -O3 -DFTL_EFFECT_NATIVE -Isrc src/cli/main.cpp -o build/ftl-native
+sh tests/effect.sh "$PWD/build/ftl-native" /absolute/path/to/tsrs /absolute/path/to/node_modules/effect
+sh tests/effect-registry.sh /absolute/path/to/tsrs "$PWD/build/ftl-native" /absolute/path/to/deps/node_modules
+```
+
+`--version` identifies it as `Effect diagnostics 0.80.0 (native C++)`. The executable links
+only the platform C runtime and can be copied alone. It reads the same plugin options,
+per-file overrides, directives and severity policy and integrates findings into the owning
+checker's diagnostics, `@ts-expect-error` accounting, incremental cache and exit status.
+Rules are reimplemented in C++ against the pinned 0.80.0 registry; deeper type-graph
+behavior (for example generic-inference contextual stability and computed API stability
+surfaces) can still differ from the patched tsrs checker outside the preview corpus.
+
 To compare diagnostic text, exit codes, suppression, incremental builds and emit decisions,
 use the **patched tsrs executable** from `@effect/tsgo@0.80.0` and `effect@4.2.2`:
 
