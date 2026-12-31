@@ -2494,6 +2494,10 @@ static void stability_check_contextual_object_member(RuleContext& ctx, Ast::Node
         props.push(prop);
     };
     if (ctype->flags_ & Checker::TypeFlagsUnion) {
+        if (auto* discriminated = ctx.c->discriminate_contextual_type_by_object_members(parent, ctype))
+            ctype = discriminated;
+    }
+    if (ctype->flags_ & Checker::TypeFlagsUnion) {
         Slice<Checker::Type*> members = ctype->as_union_type()->types_;
         for (auto t : members)
             if (t) add_prop(ctx.c->get_property_of_type(t, pname));
