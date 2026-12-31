@@ -8975,103 +8975,6 @@ static void rule_leakingRequirements(RuleContext& ctx) {
     }
 }
 
-static void rule_missingPipeableSignature(RuleContext& ctx) {
-    auto module_symbol = ctx.c->get_symbol_of_declaration(ctx.sf->as_node());
-    if (!module_symbol) return;
-    auto* exports = ctx.c->get_exports_of_module(module_symbol);
-    if (!exports) return;
-    for (auto [export_name, export_symbol] : Ast::SymbolMap::all(exports)) {
-        if (!export_symbol) continue;
-        auto target = export_symbol;
-        if (target->flags() & Ast::SymbolFlagsAlias) {
-            auto next = ctx.c->get_immediate_aliased_symbol(target);
-            if (next) target = next;
-        }
-        Ast::Node* declaration = nullptr;
-        for (auto d : target->declarations()) {
-            if (Ast::get_source_file_of_node(d) == ctx.sf) { declaration = d; break; }
-        }
-        if (!declaration) continue;
-        Ast::Node* location = nullptr;
-        if (target->value_declaration()) location = target->value_declaration()->name();
-        if (!location) location = declaration->name();
-        if (!location) location = declaration;
-        auto export_type = ctx.c->get_type_of_symbol(target);
-        if (!export_type) continue;
-        auto signatures = ctx.c->get_signatures_of_type(export_type, Checker::SignatureKindCall);
-        if (!len(signatures)) continue;
-        auto eligible = [&](Checker::Signature* sig) {
-            return sig && !Checker::signature_has_rest_parameter(sig) && len(sig->parameters) >= 2;
-        };
-        // Determine if any eligible signature has a matching pipeable overload (reordered params).
-        auto matches_pipe = [&](Checker::Signature* df, Checker::Signature* cand, int subject_index) {
-            if (!df || !cand || df == cand) return false;
-            if (len(cand->parameters) != len(df->parameters)) return false;
-            // candidate parameter order: subject moved to first or last.
-            int n = len(df->parameters);
-            for (int i = 0; i < n; ++i) {
-                int src_i = i == 0 ? subject_index : (subject_index == 0 ? i : i);
-                if (subject_index == 0) src_i = i;
-                else if (subject_index == n - 1) src_i = i == n - 1 ? 0 : i - 1;
-                if (subject_index == 0) src_i = i;
-                if (subject_index == n - 1) src_i = i == n - 1 ? 0 : i;
-                auto a = ctx.c->get_type_of_symbol(df->parameters[src_i]);
-                auto b = ctx.c->get_type_of_symbol(cand->parameters[i]);
-                if (!a || !b) return false;
-                if (!ctx.c->is_type_assignable_to(a, b) || !ctx.c->is_type_assignable_to(b, a)) return false;
-            }
-            return true;
-        };
-        for (auto sig : signatures) {
-            if (!eligible(sig)) continue;
-            bool has_pipe = false, is_pipe_target = false;
-            int n = len(sig->parameters);
-            for (int subject_index : {0, n - 1}) {
-                for (auto cand : signatures) {
-                    if (cand == sig) continue;
-                    if (matches_pipe(sig, cand, subject_index)) { has_pipe = true; break; }
-                }
-            }
-            if (has_pipe) continue;
-            // is_pipe_target: another signature matched this as candidate
-            for (auto other : signatures) {
-                if (other == sig || !eligible(other)) continue;
-                int m = len(other->parameters);
-                for (int subject_index : {0, m - 1})
-                    if (matches_pipe(other, sig, subject_index)) { is_pipe_target = true; break; }
-            }
-            if (is_pipe_target) continue;
-            // Must be declared in this source file or have local implementation syntax.
-            bool local_decl = sig->declaration() && Ast::get_source_file_of_node(sig->declaration()) == ctx.sf;
-            bool local_impl = false;
-            if (target->value_declaration()) {
-                auto vd = target->value_declaration();
-                if (Ast::get_source_file_of_node(vd) == ctx.sf) {
-                    Ast::Node* expr = nullptr;
-                    if (vd->kind == Ast::KindVariableDeclaration) expr = vd->as_variable_declaration()->initializer;
-                    if (expr) {
-                        auto e = skip_parens(expr);
-                        if (e && (e->kind == Ast::KindArrowFunction || e->kind == Ast::KindFunctionExpression))
-                            local_impl = true;
-                        if (e && e->kind == Ast::KindCallExpression) {
-                            auto callee = skip_parens(e->as_call_expression()->expression);
-                            if (callee && is_effect_module_api(ctx.c, callee, "Function", "dual")) local_impl = true;
-                        }
-                    }
-                }
-            }
-            if (!local_decl && !local_impl) continue;
-            Str sig_text = ctx.c->signature_to_arrow_string(sig, location);
-            Strings::Builder b;
-            b.write_string(sstr("Exported function `"));
-            b.write_string(export_name);
-            b.write_string(sstr("` has no pipeable overload corresponding to its signature `"));
-            b.write_string(sig_text);
-            b.write_string(sstr("`. effect(missingPipeableSignature)"));
-            add_hit(ctx, location, copy_str(b.view()), 377101);
-        }
-    }
-}
 
 static bool is_narrowable_reference(Ast::Node* node) {
     if (!node) return false;
@@ -10020,6 +9923,119 @@ static bool pflow_matches_pipeable_signature(Checker::Checker* c, Checker::Signa
     if (pflow_instantiates_to_data_first(c, df, cand, subject_index)) return true;
     if (pflow_compare_signature_types(c, df, cand, subject_index, true)) return true;
     return false;
+}
+
+static bool pflow_matches_pipeable_signature_by_declaration(Checker::Checker* c, Checker::Signature* data_first,
+                                                            Checker::Signature* candidate, int subject_index) {
+    if (!data_first || !candidate || subject_index < 0 || subject_index >= len(data_first->parameters)) return false;
+    Slice<Checker::Type*> args{};
+    Checker::Type* subject_type = nullptr;
+    for (int i = 0; i < len(data_first->parameters); ++i) {
+        if (i == subject_index) {
+            subject_type = c->get_type_of_symbol(data_first->parameters[i]);
+            continue;
+        }
+        args.push(c->get_type_of_symbol(data_first->parameters[i]));
+    }
+    if (!pflow_argument_types_match_parameters(c, args, candidate)) return false;
+    if (!pflow_candidate_accepts_subject(c, candidate, subject_type)) return false;
+    auto df = pflow_raw_signature(data_first);
+    auto cand = pflow_raw_signature(candidate);
+    if (!df || !cand) return false;
+    if (pflow_compare_signature_types(c, df, cand, subject_index, false)) return true;
+    if (pflow_instantiates_to_data_first(c, df, cand, subject_index)) return true;
+    return false;
+}
+static void rule_missingPipeableSignature(RuleContext& ctx) {
+    auto module_symbol = ctx.c->get_symbol_of_declaration(ctx.sf->as_node());
+    if (!module_symbol) return;
+    auto* exports = ctx.c->get_exports_of_module(module_symbol);
+    if (!exports) return;
+    for (auto [export_name, export_symbol] : Ast::SymbolMap::all(exports)) {
+        if (!export_symbol) continue;
+        auto target = export_symbol;
+        if (target->flags() & Ast::SymbolFlagsAlias) {
+            auto next = ctx.c->resolve_alias(target);
+            if (next && next != ctx.c->unknown_symbol) target = next;
+        }
+        Ast::Node* target_declaration = nullptr;
+        for (auto d : target->declarations()) {
+            if (Ast::get_source_file_of_node(d) == ctx.sf) {
+                target_declaration = d;
+                break;
+            }
+        }
+        if (!target_declaration) continue;
+        Ast::Node* location = nullptr;
+        if (target->value_declaration()) location = target->value_declaration()->name();
+        if (!location) location = target_declaration->name();
+        if (!location) location = target_declaration;
+        auto export_type = ctx.c->get_type_of_symbol(target);
+        if (!export_type) continue;
+        auto signatures = ctx.c->get_signatures_of_type(export_type, Checker::SignatureKindCall);
+        if (!len(signatures)) continue;
+        Slice<Checker::Signature*> pipeable_targets{};
+        Slice<Checker::Signature*> has_pipeable{};
+        auto contains_sig = [](Slice<Checker::Signature*>& list, Checker::Signature* sig) {
+            for (auto x : list)
+                if (x == sig) return true;
+            return false;
+        };
+        for (auto data_first : signatures) {
+            if (!data_first || Checker::signature_has_rest_parameter(data_first) ||
+                len(data_first->parameters) < 2)
+                continue;
+            int n = len(data_first->parameters);
+            int indices[2] = {0, n - 1};
+            for (int k = 0; k < 2; ++k) {
+                int subject_index = indices[k];
+                for (auto candidate : signatures) {
+                    if (!candidate || candidate == data_first) continue;
+                    if (pflow_matches_pipeable_signature_by_declaration(ctx.c, data_first, candidate, subject_index)) {
+                        if (!contains_sig(has_pipeable, data_first)) has_pipeable.push(data_first);
+                        if (!contains_sig(pipeable_targets, candidate)) pipeable_targets.push(candidate);
+                    }
+                }
+            }
+        }
+        for (auto signature : signatures) {
+            if (!signature || Checker::signature_has_rest_parameter(signature) || len(signature->parameters) < 2)
+                continue;
+            if (contains_sig(pipeable_targets, signature) || contains_sig(has_pipeable, signature)) continue;
+            bool declared_local =
+                signature->declaration() && Ast::get_source_file_of_node(signature->declaration()) == ctx.sf;
+            bool local_syntax = false;
+            if (!declared_local) {
+                auto vd = target->value_declaration();
+                if (vd && Ast::get_source_file_of_node(vd) == ctx.sf) {
+                    Ast::Node* expr = nullptr;
+                    if (vd->kind == Ast::KindVariableDeclaration)
+                        expr = vd->as_variable_declaration()->initializer;
+                    else if (vd->kind == Ast::KindExportAssignment)
+                        expr = vd->as_export_assignment()->expression;
+                    if (expr) {
+                        auto e = Ast::skip_outer_expressions(expr, Ast::OEKAll);
+                        if (e && (e->kind == Ast::KindArrowFunction || e->kind == Ast::KindFunctionExpression)) {
+                            local_syntax = true;
+                        } else if (e && e->kind == Ast::KindCallExpression) {
+                            auto callee = Ast::skip_outer_expressions(e->as_call_expression()->expression, Ast::OEKAll);
+                            if (callee && is_effect_module_api(ctx.c, callee, "Function", "dual"))
+                                local_syntax = true;
+                        }
+                    }
+                }
+            }
+            if (!declared_local && !local_syntax) continue;
+            Str sig_text = ctx.c->signature_to_arrow_string(signature, location);
+            Strings::Builder b;
+            b.write_string(sstr("Exported function `"));
+            b.write_string(export_name);
+            b.write_string(sstr("` has no pipeable overload corresponding to its signature `"));
+            b.write_string(sig_text);
+            b.write_string(sstr("`. effect(missingPipeableSignature)"));
+            add_hit(ctx, location, copy_str(b.view()), 377101);
+        }
+    }
 }
 
 static bool pflow_is_sibling_intersection_constituent(Ast::Node* left, Ast::Node* right) {
