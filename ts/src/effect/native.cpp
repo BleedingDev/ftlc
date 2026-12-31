@@ -5520,51 +5520,114 @@ static void rule_serviceNotAsClass(RuleContext& ctx) {
         add_hit(ctx, vd->initializer, copy_str(b.view()), 377056);
     }
 }
+static Ast::Symbol* utt_resolve_alias_symbol(Checker::Checker* c, Ast::Symbol* symbol) {
+    int guard = 0;
+    while (symbol && (symbol->flags() & Ast::SymbolFlagsAlias) && guard++ < 32) {
+        auto target = c->resolve_alias(symbol);
+        if (!target || target == symbol) break;
+        symbol = target;
+    }
+    return symbol;
+}
+static Checker::Type* utt_resolved_symbol_type(Checker::Checker* c, Ast::Symbol* symbol, Ast::Node* location) {
+    if (!symbol || !location) return nullptr;
+    if (symbol->flags() & Ast::SymbolFlagsType) return c->get_declared_type_of_symbol(symbol);
+    return c->get_type_of_symbol(symbol);
+}
+static Ast::Symbol* utt_resolve_qualified_type_member(Checker::Checker* c, Ast::Node* location,
+                                                      Ast::Symbol* left_symbol, Checker::Type* left_type,
+                                                      Str member_name) {
+    if (!location || !member_name.n) return nullptr;
+    if (left_symbol) {
+        if (auto exports = c->get_exports_of_module(left_symbol)) {
+            if (auto member = exports->get(member_name)) return member;
+        }
+        auto declared = c->get_declared_type_of_symbol(left_symbol);
+        if (declared) {
+            if (auto member = c->get_property_of_type(declared, member_name)) return member;
+        }
+    }
+    if (left_type) {
+        if (auto member = c->get_property_of_type(left_type, member_name)) return member;
+    }
+    return nullptr;
+}
+static void utt_resolve_entity_name_as_type(Checker::Checker* c, Ast::Node* location, Ast::Node* entity_node,
+                                            Ast::Symbol*& out_symbol, Checker::Type*& out_type) {
+    out_symbol = nullptr;
+    out_type = nullptr;
+    if (!location || !entity_node) return;
+    if (entity_node->kind == Ast::KindIdentifier) {
+        auto symbol = c->resolve_name(location, entity_node->text(),
+                                      Ast::SymbolFlagsType | Ast::SymbolFlagsNamespace, nullptr, false, false);
+        symbol = utt_resolve_alias_symbol(c, symbol);
+        out_symbol = symbol;
+        out_type = utt_resolved_symbol_type(c, symbol, location);
+        return;
+    }
+    if (entity_node->kind == Ast::KindQualifiedName) {
+        auto qn = entity_node->as_qualified_name();
+        Ast::Symbol* left_symbol = nullptr;
+        Checker::Type* left_type = nullptr;
+        utt_resolve_entity_name_as_type(c, location, qn->left, left_symbol, left_type);
+        auto member = utt_resolve_qualified_type_member(c, location, left_symbol, left_type,
+                                                        qn->right ? qn->right->text() : Str{});
+        member = utt_resolve_alias_symbol(c, member);
+        out_symbol = member;
+        out_type = utt_resolved_symbol_type(c, member, location);
+    }
+}
+static bool utt_symbol_has_declaration(Ast::Symbol* symbol, Ast::Node* declaration) {
+    if (!symbol || !declaration) return false;
+    for (auto d : symbol->declarations())
+        if (d == declaration) return true;
+    return false;
+}
+static bool utt_is_self_referential_type_reference(Ast::Symbol* symbol, Ast::Node* location) {
+    if (!symbol || !location) return false;
+    bool in_heritage_clause = false;
+    for (auto current = location->parent; current; current = current->parent) {
+        switch (current->kind) {
+            case Ast::KindHeritageClause: in_heritage_clause = true; break;
+            case Ast::KindTypeAliasDeclaration:
+                if (utt_symbol_has_declaration(symbol, current)) return true;
+                break;
+            case Ast::KindInterfaceDeclaration:
+                if (in_heritage_clause && utt_symbol_has_declaration(symbol, current)) return true;
+                in_heritage_clause = false;
+                break;
+            default: break;
+        }
+    }
+    return false;
+}
 static void rule_unnecessaryTypeofType(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindTypeQuery) continue;
         auto tq = node->as_type_query_node();
-        if (!tq->expr_name) continue;
-        Str text = ctx.sf->text().sub(error_start(ctx.sf, tq->expr_name), error_end(ctx.sf, tq->expr_name));
-        if (!Strings::has_suffix(text, ".Type")) continue;
-        Str inner = text.to(text.n - 5);
-        if (!inner.n) continue;
-        // The inner entity must resolve as a type (the canonical exported type),
-        // not merely a value schema whose `.Type` is a property.
-        if (tq->expr_name->kind == Ast::KindQualifiedName) {
-            auto inner_node = tq->expr_name->as_qualified_name()->left;
-            Ast::Symbol* inner_sym = nullptr;
-            if (inner_node && inner_node->kind == Ast::KindQualifiedName) {
-                auto qn = inner_node->as_qualified_name();
-                auto left_sym = qn->left ? ctx.c->get_symbol_at_location(qn->left) : nullptr;
-                left_sym = alias_target_of(ctx.c, left_sym);
-                if (left_sym && qn->right) inner_sym = module_export_symbol(ctx.c, left_sym, qn->right->text());
-            } else if (inner_node) {
-                inner_sym = ctx.c->get_symbol_at_location(inner_node);
-            }
-            inner_sym = alias_target_of(ctx.c, inner_sym);
-            if (!inner_sym || !(inner_sym->flags() & (Ast::SymbolFlagsType | Ast::SymbolFlagsNamespace))) continue;
-        } else continue;
-        // Skip the type alias that defines the schema type (`export type User = typeof User.Type`).
-        auto inner_last = inner;
-        int dot = Strings::last_index(inner, ".");
-        if (dot >= 0) inner_last = inner.from(dot + 1);
-        bool self_alias = false;
-        for (auto cur = node->parent; cur; cur = cur->parent) {
-            if (cur->kind == Ast::KindTypeAliasDeclaration) {
-                auto nm = cur->as_type_alias_declaration()->name();
-                if (nm && nm->text() == inner_last) self_alias = true;
-                break;
-            }
-            if (Ast::is_function_like(cur)) break;
-        }
-        if (self_alias) continue;
-        Str msg = Str("This `typeof ... .Type` query can be replaced with `") + inner +
+        if (tq->type_arguments && len(tq->type_arguments->nodes) > 0) continue;
+        auto expr_name = tq->expr_name;
+        if (!expr_name || expr_name->kind != Ast::KindQualifiedName) continue;
+        auto qn = expr_name->as_qualified_name();
+        if (!qn->right || qn->right->text() != "Type") continue;
+        auto inner_entity = qn->left;
+        if (!inner_entity) continue;
+        auto query_type = type_at_node(ctx.c, node);
+        if (!query_type) continue;
+        Ast::Symbol* inner_symbol = nullptr;
+        Checker::Type* inner_type = nullptr;
+        utt_resolve_entity_name_as_type(ctx.c, node, inner_entity, inner_symbol, inner_type);
+        if (!inner_type) continue;
+        if (utt_is_self_referential_type_reference(inner_symbol, node)) continue;
+        if (!ctx.c->is_type_assignable_to(query_type, inner_type) ||
+            !ctx.c->is_type_assignable_to(inner_type, query_type))
+            continue;
+        Str inner_text = Scanner::get_text_of_node(inner_entity);
+        Str msg = Str("This `typeof ... .Type` query can be replaced with `") + inner_text +
                   "`. effect(unnecessaryTypeofType)";
         add_hit(ctx, node, msg, 377090);
     }
 }
-
 static void rule_emptySchemaStructInTool(RuleContext& ctx) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindCallExpression) continue;
