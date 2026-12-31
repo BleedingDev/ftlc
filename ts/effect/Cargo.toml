@@ -9,7 +9,14 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ets_shim = { path = "upstream/crates/ets_shim" }
-ets_etscheckerhooks = { path = "upstream/crates/ets_etscheckerhooks" }
+ets_etscheckerhooks = { path = "upstream/crates/ets_etscheckerhooks", optional = true }
 ets_etsexecutehooks = { path = "upstream/crates/ets_etsexecutehooks" }
 ets_rule = { path = "upstream/crates/ets_rule" }
 ets_etscore = { path = "upstream/crates/ets_etscore" }
+ets_rulerunner = { path = "upstream/crates/ets_rulerunner", optional = true }
+ets_effectconfigraw = { path = "upstream/crates/ets_effectconfigraw", optional = true }
+ets_effectconfigcheck = { path = "upstream/crates/ets_effectconfigcheck", optional = true }
+
+[features]
+default = ["dep:ets_etscheckerhooks"]
+direct = ["dep:ets_rulerunner", "dep:ets_effectconfigraw", "dep:ets_effectconfigcheck"]

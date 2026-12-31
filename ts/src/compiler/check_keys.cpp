@@ -120,6 +120,11 @@ struct KeyMaker {
                     if (auto [to, ok] = indices.find(file); file && ok) references[i].files.push(to);
                 });
                 own_text[i] = hash_of_file(files[i], Xxh3::hash_string128(files[i]->text()));
+#ifdef FTL_EFFECT
+                // A rule or policy edit can change TS2578 without changing the source.
+                for (auto d : program->effect_findings[files[i]])
+                    own_text[i] = mix(own_text[i].hi, own_text[i].lo, d->pos());
+#endif
                 outside[i] = hash_of_file(files[i], hash_of_outside(files[i]));
             }));
         }

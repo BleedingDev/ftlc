@@ -55,7 +55,16 @@ fn check(
     data: *mut c_void,
     report: Report,
 ) -> Result<bool, &'static str> {
+    #[cfg(not(feature = "direct"))]
     ets_etscheckerhooks::init();
+    #[cfg(feature = "direct")]
+    {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            ets_effectconfigraw::register();
+            ets_effectconfigcheck::register();
+        });
+    }
     let host = Host(ets_shim::core::tspath::normalize_path(
         &osvfs::getwd().map_err(|_| "cannot read cwd")?,
     ));
@@ -93,6 +102,9 @@ fn check(
     let program =
         compiler::new_program(&ctx, input).map_err(|_| "cannot construct Effect program")?;
     let result = (|| {
+        #[cfg(feature = "direct")]
+        let mut findings = direct(&ctx, program, &policy)?;
+        #[cfg(not(feature = "direct"))]
         let mut findings = compiler::get_diagnostics_of_any_program(
             &ctx,
             program,
@@ -143,7 +155,8 @@ fn check(
 /// # Safety
 /// `project` and the `argc` entries of `argv` must be valid C strings. The caller
 /// must copy findings during the synchronous callback and not unwind across it.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "direct", unsafe(export_name = "ftl_effect_direct_v1"))]
+#[cfg_attr(not(feature = "direct"), unsafe(no_mangle))]
 pub unsafe extern "C" fn ftl_effect_v1(
     project: *const c_char,
     argc: usize,
@@ -177,4 +190,52 @@ pub unsafe extern "C" fn ftl_effect_v1(
         }
         Err(_) => -1,
     }
+}
+
+// Run the entire upstream registry, but ask for types only when a rule
+// needs them. FTL owns the ordinary semantic and declaration checks.
+#[cfg(feature = "direct")]
+fn direct(
+    ctx: &Context,
+    program: &'static compiler::Program,
+    policy: &ets_etscore::EffectPluginOptions,
+) -> Result<Vec<P<Diagnostic>>, &'static str> {
+    let mut findings = program.get_config_file_parsing_diagnostics();
+    if !program.get_syntactic_diagnostics(ctx, None).is_empty() {
+        return Ok(findings);
+    }
+    let initial = findings.len();
+    findings.extend(program.get_program_diagnostics());
+    program.bind_source_files();
+    findings.extend(program.get_global_diagnostics(ctx));
+    if findings.len() != initial || !ets_etscore::diagnostics_enabled(Some(policy)) {
+        return Ok(findings);
+    }
+    let files: Vec<_> = program
+        .get_source_files()
+        .iter()
+        .copied()
+        .filter(|&file| {
+            !file.is_declaration_file()
+                && !program.is_source_file_from_external_library(file)
+                && !program.skip_type_checking(file, false)
+                && !ets_shim::ast::is_plain_js_file(Some(file), program.options().check_js)
+        })
+        .collect();
+    let min = ets_rulerunner::min_visible_severity(Some(policy));
+    let output = std::sync::Mutex::new(Ok(findings));
+    if !program.for_each_checker_group(ctx, &files, |checker, _, file| {
+        match ets_rulerunner::run(ctx, program, checker, file, Some(policy), None, min) {
+            Ok(ds) if !ds.is_empty() => {
+                if let Ok(all) = &mut *output.lock().unwrap() {
+                    all.extend(ds);
+                }
+            }
+            Ok(_) => (),
+            Err(_) => *output.lock().unwrap() = Err("Effect rule failed"),
+        }
+    }) {
+        return Err("no Effect checker pool");
+    }
+    output.into_inner().unwrap()
 }

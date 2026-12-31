@@ -46,6 +46,15 @@ grep -q 'error TS2322:' got
 write '// @effect-diagnostics-next-line floatingEffect:off' 'Effect.succeed(42);'
 compare --noEmit
 test ! -s got
+# TypeScript directives do not hide Effect findings. An expectation is
+# still consumed; a genuinely unused one on a different line must survive.
+write '// @ts-expect-error' 'Effect.succeed(42);' '// @ts-expect-error' 'export const ok = 1;'
+compare --noEmit --incremental
+grep -q '^test.ts(3,1): error TS377001:' got
+grep -q '^test.ts(4,1): error TS2578:' got
+write '// @ts-ignore' 'Effect.succeed(42);'
+compare --noEmit
+grep -q 'error TS377001:' got
 write 'Effect.succeed(42);'
 # --build forks a project worker on macOS. Initializing frameworks only in
 # that worker crashes before any Effect finding is returned.

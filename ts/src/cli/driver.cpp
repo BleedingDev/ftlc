@@ -440,7 +440,11 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
         if (opts->version != Core::TSTrue && opts->all != Core::TSTrue) return print_help(out, pretty), 0;
         out.write_string("ftl-ts " FTL_TS_VERSION " (TypeScript " + Core::version_of_port + ")\n");
 #ifdef FTL_EFFECT
+#ifdef FTL_EFFECT_DIRECT
+        out.write_string("Effect diagnostics 0.80.0 (direct rules, tsrs 7.1.0 type queries)\n");
+#else
         out.write_string("Effect diagnostics 0.80.0 (tsrs 7.1.0)\n");
+#endif
 #endif
         if (opts->all == Core::TSTrue) out.write_string(Str(all_options, sizeof all_options));
         return 0;
@@ -565,15 +569,28 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     po.config = cmd;
     po.host = host;
     auto* prog = Compiler::new_program(po);
-    if (saves || is_watched) fs.skip_known(prog);
-    double t2 = seconds();
-    usize m2 = arena_bytes();
 #ifdef FTL_EFFECT
+    double effect_start = seconds();
     // Release the provider's typed graph before constructing FTL's checkers.
     Slice<Ast::Diagnostic*> effect_diags;
     int effect = Effect::check(prog, cmd, config, args, effect_diags);
     if (effect < 0) return refuse("Effect analysis failed; check libftl_effect.dylib beside the executable");
-    double effect_time = seconds() - t2;
+    // Effect diagnostics use their own suppression policy but count as uses
+    // of @ts-expect-error. Keep them out of the ordinary error/emit decision.
+    for (auto d : effect_diags) {
+        auto* file = d->file();
+        if (!file || !len(file->comment_directives)) continue;
+        auto uses = prog->effect_findings[file];
+        uses.push(d);
+        prog->effect_findings.set(file, uses);
+    }
+    double effect_time = seconds() - effect_start;
+#endif
+    if (saves || is_watched) fs.skip_known(prog);
+    double t2 = seconds();
+    usize m2 = arena_bytes();
+#ifdef FTL_EFFECT
+    t2 -= effect_time;
 #endif
     prog->bind_source_files();
     double t3 = seconds();

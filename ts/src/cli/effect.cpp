@@ -60,7 +60,12 @@ static int check(Compiler::Program* program, TsOptions::ParsedCommandLine* cmd, 
         || !Core::some(o->plugins, [](Core::PluginImport p) { return p.name == "@effect/language-service"; })) return 0;
     void* handle = load();
     using Check = int (*)(const char*, usize, const char* const*, void*, bool (*)(void*, const Finding*));
-    auto run = handle ? reinterpret_cast<Check>(dlsym(handle, "ftl_effect_v1")) : nullptr;
+#ifdef FTL_EFFECT_DIRECT
+    const char* entry = "ftl_effect_direct_v1";
+#else
+    const char* entry = "ftl_effect_v1";
+#endif
+    auto run = handle ? reinterpret_cast<Check>(dlsym(handle, entry)) : nullptr;
     if (!run) {
         if (const char* error = dlerror()) fprintf(stderr, "ftl-ts: %s\n", error);
         return -1;

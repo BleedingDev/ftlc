@@ -754,6 +754,13 @@ Slice<Ast::Diagnostic*> Program::with_bind_diagnostics(Ast::SourceFile* source_f
     if (auto is_check_js = is_js && Ast::is_check_js_enabled_for_file(source_file, compiler_options))
         diags.push_all(source_file->jsdoc_diagnostics());
     auto [filtered, directives_by_line] = get_diagnostics_with_preceding_directives(source_file, diags);
+#ifdef FTL_EFFECT
+    if (len(source_file->comment_directives) && effect_findings.has(source_file)) {
+        auto used = get_diagnostics_with_preceding_directives(source_file, effect_findings[source_file]).b;
+        for (auto [line, directive] : used)
+            if (directive.kind == Ast::CommentDirectiveKindIgnore) directives_by_line.set(line, directive);
+    }
+#endif
     for (auto [_, directive] : directives_by_line)
         if (directive.kind == Ast::CommentDirectiveKindExpectError)
             filtered.push(Ast::new_diagnostic(source_file, directive.loc, Diagnostics::Unused_ts_expect_error_directive,

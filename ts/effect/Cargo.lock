@@ -331,10 +331,13 @@ dependencies = [
 name = "ftl_effect"
 version = "0.1.0"
 dependencies = [
+ "ets_effectconfigcheck",
+ "ets_effectconfigraw",
  "ets_etscheckerhooks",
  "ets_etscore",
  "ets_etsexecutehooks",
  "ets_rule",
+ "ets_rulerunner",
  "ets_shim",
 ]
 

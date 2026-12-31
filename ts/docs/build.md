@@ -19,8 +19,9 @@ The binaries are built this way in each release of FTLC, by the FTLC of that rel
 From `ts`, with FTLC 0.5.9, Git and Rust 1.100.1:
 
 ```sh
-sh effect/build.sh
-bin="$PWD/effect/target/release/ftl-ts"
+sh effect/build.sh hybrid
+sh effect/build.sh direct
+bin="$PWD/effect/target/release/direct/ftl-ts"
 "$bin" --version
 "$bin" --noEmit --pretty false -p /path/to/tsconfig.json
 ```
@@ -29,12 +30,23 @@ Keep `libftl_effect.dylib` next to the executable in a trusted directory. The sc
 Effect's `@effect/tsgo@0.80.0` and tsrs `v7.1.0`, verifies both commits, applies Effect's
 patches and builds the library with locked dependencies. The regular build does not use Rust.
 
-This is a two-checker build. For a project with `@effect/language-service`, the library
-reads the project with Effect's own config parser and builds the tsrs graph required by
-its rules. Only Effect diagnostics and their blocking status cross the boundary. FTL TS
-checks TypeScript and writes all outputs. The two checkers target different TypeScript
-versions, so they can resolve different programs. An unmappable finding or a missing
-library fails the check. This does not implement a general plugin host or change `--showConfig`.
+Both builds use the complete upstream rule registry (160 rules in this pin), subject to
+Effect version, config, severity and directives. They differ in when a rule gets types:
+
+- `hybrid` (default): run the patched tsrs semantic pass and its after-check hooks.
+- `direct`: dispatch the rules on each eligible file via `ets_rulerunner`, asking tsrs for
+  types on demand. No second whole-program semantic or declaration pass. Files stay with
+  their assigned checker; `--checkers` also controls the rule provider. This is experimental:
+  rules cannot read expression types recorded during an earlier whole-file check.
+
+Each mode writes a binary and library to its own directory. `--version` identifies the
+mode. A library from the wrong mode cannot be used. Both modes still require a separate
+tsrs graph: `ets_rulerunner` downcasts to a concrete tsrs program. Neither is a standalone
+C++ port. FTL TS handles ordinary diagnostics, TypeScript directives, incremental results
+and all output. Effect findings count toward `@ts-expect-error` but only Effect directives
+can suppress them. The checkers target different TypeScript versions and may resolve
+different programs. An unmappable finding or a missing library fails the check. This does
+not implement a general plugin host or change `--showConfig`.
 
 To compare diagnostic text, exit codes, suppression, incremental builds and emit decisions,
 use the **patched tsrs executable** from `@effect/tsgo@0.80.0` and `effect@4.2.2`:

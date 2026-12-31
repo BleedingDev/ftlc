@@ -80,6 +80,9 @@ struct ProcessedFiles {
 
 struct Program : OutputPaths::OutputPathsHost, ProcessedFiles {
     ProgramConfig opts{};
+#ifdef FTL_EFFECT
+    HashMap<Ast::SourceFile*, Slice<Ast::Diagnostic*>> effect_findings = make_map<Ast::SourceFile*, Slice<Ast::Diagnostic*>>();
+#endif
     ProgramHosts hosts{};
     Module::DefaultResolver* resolver{};
     IncludeProcessor include_processor{};
