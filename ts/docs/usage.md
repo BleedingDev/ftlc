@@ -39,7 +39,7 @@ The files that it writes do the same as those of `tsc`, and do not look the same
 **What does not work**, and says so with exit code 1. The other files of the project are written:
 
 - some new syntax for older targets: decorators without `--experimentalDecorators` before `esnext`, `using` outside of functions before `esnext`, `accessor` fields before `es2022`, `super` in static fields before `es2022`, async generators and `for await` before `es2018`, `**=` before `es2016`, and a few rare forms;
-- declarations of JavaScript files that are CommonJS, or have a method with `@overload`;
+- declarations of CommonJS JavaScript files other than a single top-level `module.exports = { ... }` object assignment, or of JavaScript files with an `@overload` method;
 - ES5, AMD, UMD and SystemJS, which TypeScript 7 has dropped too;
 - `--build --watch`, `--runExternalCode`, profiles and traces, also when a config asks for them.
 

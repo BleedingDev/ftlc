@@ -8,6 +8,8 @@ struct Declarations : SourceEdits {
     ::Declarations::Findings& found;
     Declarations(Checker::Checker* c, Ast::SourceFile* file, ::Declarations::DeclarationChecker& checker)
         : SourceEdits(file), c(c), checker(checker), found(*checker.findings) {}
+    Ast::Node* commonjs_assignment = nullptr;
+    bool prepare_commonjs();
     void write(Output& out);
     bool is_kept(Ast::Node* n);
     bool has_base(Ast::Node* n);

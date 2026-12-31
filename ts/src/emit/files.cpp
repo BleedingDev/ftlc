@@ -131,9 +131,8 @@ void write_files(Compiler::Program* program, WriteFile to_disk, Written& written
         bool has_other = Core::some<Ast::Node*>(file->statements->nodes, [&](Ast::Node* n) {
             return is_other(n) || Ast::is_class_declaration(n) && Core::some(n->members(), is_other);
         });
-        if (file->is_js() && (file->commonjs_module_indicator || has_other))
-            return refuse(nullptr,
-                          "declarations of JavaScript files that are CommonJS or have a method with @overload");
+        if (file->is_js() && has_other)
+            return refuse(nullptr, "declarations of JavaScript files with an @overload method");
         auto& checker = *alloc<::Declarations::DeclarationChecker>(::Declarations::DeclarationChecker(c, file));
         checker.findings = create<::Declarations::Findings>();
         checker.check_source_file();
@@ -146,6 +145,8 @@ void write_files(Compiler::Program* program, WriteFile to_disk, Written& written
         Output out{file->text()};
         if (paths->declaration_map_path() != "") out.lines = file->ecma_line_map();
         auto& declarations = *alloc<Declarations>(Declarations(c, file, checker));
+        if (file->is_js() && file->commonjs_module_indicator && !declarations.prepare_commonjs())
+            return refuse(nullptr, "declarations for this form of CommonJS export");
         declarations.write(out);
         write(path, finished(out, program, file, path, paths->declaration_map_path(), write));
     };
