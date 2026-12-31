@@ -66,6 +66,14 @@ int main(int argc, char** argv) {
     if (!at) fail("cannot find out the current directory: was it deleted?");
 #endif
     Str cwd(at, int(strlen(at)));
+#if !defined(__wasm__)
+    // Like Go's os.Getwd, retain a symlink spelling only if PWD names this directory.
+    if (const char* pwd = getenv("PWD"); pwd && *pwd == '/' && strcmp(at, pwd)) {
+        struct stat here, there;
+        if (!stat(".", &here) && !stat(pwd, &there) && here.st_dev == there.st_dev && here.st_ino == there.st_ino)
+            cwd = TsPath::normalize_path(Str(pwd, int(strlen(pwd))));
+    }
+#endif
     static ReadyLibs none;
     ReadyLibs* libs = &none;
 #if !defined(__wasm__) && !defined(FTL_WIDE)
