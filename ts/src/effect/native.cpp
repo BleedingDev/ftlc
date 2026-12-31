@@ -13055,43 +13055,87 @@ static Str typed_schema_decoder_name(Checker::Checker* c, Ast::Node* callee, Str
     }
     return {};
 }
+static bool ptd_schema_decoder_transformation(Checker::Checker* c, PFlowStep& st, Ast::Node*& callee,
+                                              Ast::Node*& schema) {
+    callee = nullptr;
+    schema = nullptr;
+    if (st.kind == PF_Pipe || st.kind == PF_Pipeable || st.kind == PF_DataFirst || st.kind == PF_DataLast) {
+        if (len(st.args) > 0) {
+            callee = st.callee;
+            schema = st.args[0];
+            return true;
+        }
+        return false;
+    }
+    if (st.kind == PF_Call || st.kind == PF_CallWithOptionals) {
+        if (st.kind == PF_Call && len(st.args) > 0) {
+            callee = st.callee;
+            schema = st.args[0];
+            return true;
+        }
+        if (st.callee && st.callee->kind == Ast::KindCallExpression) {
+            auto factory = st.callee->as_call_expression();
+            if (factory->arguments && len(factory->arguments->nodes) > 0) {
+                callee = factory->expression;
+                schema = factory->arguments->nodes[0];
+                return true;
+            }
+        }
+    }
+    return false;
+}
 static void rule_preferTypedSchemaDecoder(RuleContext& ctx) {
     if (!is_effect_v4(ctx.c)) return;
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        auto outer = node->as_call_expression();
-        if (!outer->expression || outer->expression->kind != Ast::KindCallExpression) continue;
-        auto inner = outer->expression->as_call_expression();
-        Str unknown{};
-        Str typed = typed_schema_decoder_name(ctx.c, inner->expression, unknown);
-        if (!typed.n) continue;
-        if (!inner->arguments || !len(inner->arguments->nodes)) continue;
-        auto schema_node = inner->arguments->nodes[0];
-        SchemaParts sp{};
-        if (!schema_types_at_location(ctx.c, schema_node, sp)) continue;
-        if (!outer->arguments || !len(outer->arguments->nodes)) continue;
-        auto input_node = outer->arguments->nodes[0];
-        auto input_type = type_at_node(ctx.c, input_node);
-        if (!input_type) continue;
-        if (input_type->flags() & (Checker::TypeFlagsAny | Checker::TypeFlagsUnknown)) continue;
-        Collections::Set<Checker::Type*> seen{};
-        if (contains_unresolved_type_variable(ctx.c, input_type, seen)) continue;
-        auto assignable = input_type;
-        auto lit = skip_parens(input_node);
-        if (lit && (lit->kind == Ast::KindObjectLiteralExpression || lit->kind == Ast::KindArrayLiteralExpression))
-            assignable = ctx.c->check_expression_with_contextual_type(lit, sp.e, nullptr, Checker::CheckModeTypeOnly);
-        if (!assignable || !ctx.c->is_type_assignable_to(assignable, sp.e)) continue;
-        Ast::Node* name_node = nullptr;
-        if (inner->expression && inner->expression->kind == Ast::KindPropertyAccessExpression)
-            name_node = inner->expression->as_property_access_expression()->name();
-        if (!name_node) name_node = inner->expression;
-        Strings::Builder b;
-        b.write_string(sstr("This input is already assignable to the schema's Encoded type. Use `"));
-        b.write_string(typed);
-        b.write_string(sstr("` to preserve compile-time type checking instead of discarding the input type through `"));
-        b.write_string(unknown);
-        b.write_string(sstr("`. effect(preferTypedSchemaDecoder)"));
-        add_hit(ctx, name_node, copy_str(b.view()), 377112);
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        bool effect_fn = false;
+        for (auto& st : flow.steps)
+            if (st.kind == PF_EffectFn) effect_fn = true;
+        if (effect_fn) continue;
+        for (int i = 0; i < len(flow.steps); ++i) {
+            auto& st = flow.steps[i];
+            Ast::Node* callee = nullptr;
+            Ast::Node* schema = nullptr;
+            if (!ptd_schema_decoder_transformation(ctx.c, st, callee, schema)) continue;
+            Ast::Node* name_node = nullptr;
+            if (callee && callee->kind == Ast::KindPropertyAccessExpression)
+                name_node = callee->as_property_access_expression()->name();
+            else if (callee && callee->kind == Ast::KindIdentifier)
+                name_node = callee;
+            if (!name_node) continue;
+            Str unknown{};
+            Str typed = typed_schema_decoder_name(ctx.c, callee, unknown);
+            if (!typed.n) continue;
+            SchemaParts sp{};
+            if (!schema_types_at_location(ctx.c, schema, sp)) continue;
+            Ast::Node* input_node = pflow_transformation_input_node(flow, i);
+            Checker::Type* input_type = nullptr;
+            if (i == 0)
+                input_type = flow.subject_type ? flow.subject_type : type_at_node(ctx.c, flow.subject);
+            else
+                input_type = pflow_step_out_type(ctx.c, flow.steps[i - 1]);
+            if (!input_type && input_node) input_type = type_at_node(ctx.c, input_node);
+            if (!input_type) continue;
+            if (input_type->flags() & (Checker::TypeFlagsAny | Checker::TypeFlagsUnknown)) continue;
+            Collections::Set<Checker::Type*> seen{};
+            if (contains_unresolved_type_variable(ctx.c, input_type, seen)) continue;
+            auto assignable = input_type;
+            if (input_node) {
+                auto literal = skip_parens(input_node);
+                if (literal && (literal->kind == Ast::KindObjectLiteralExpression ||
+                                literal->kind == Ast::KindArrayLiteralExpression))
+                    assignable =
+                        ctx.c->check_expression_with_contextual_type(literal, sp.e, nullptr, Checker::CheckModeTypeOnly);
+            }
+            if (!assignable || !ctx.c->is_type_assignable_to(assignable, sp.e)) continue;
+            Strings::Builder b;
+            b.write_string(sstr("This input is already assignable to the schema's Encoded type. Use `"));
+            b.write_string(typed);
+            b.write_string(sstr("` to preserve compile-time type checking instead of discarding the input type through `"));
+            b.write_string(unknown);
+            b.write_string(sstr("`. effect(preferTypedSchemaDecoder)"));
+            add_hit(ctx, name_node, copy_str(b.view()), 377112);
+        }
     }
 }
 
