@@ -2038,6 +2038,20 @@ static Str stability_module_name(Str file) {
 }
 static Str declaration_stability_tag(Ast::SourceFile* sf, Ast::Node* decl) {
     if (!sf || !decl) return {};
+    switch (decl->kind) {
+        case Ast::KindSourceFile:
+        case Ast::KindExportSpecifier:
+        case Ast::KindImportSpecifier:
+        case Ast::KindNamespaceExport:
+        case Ast::KindNamespaceImport:
+        case Ast::KindImportClause:
+        case Ast::KindNamedImports:
+        case Ast::KindNamedExports:
+            // JSDoc on `export * as X` / `export { X }` attaches to the
+            // enclosing import/export declaration, not the member symbol.
+            return {};
+        default: break;
+    }
     int start = error_start(sf, decl);
     Str before = sf->text().to(start);
     int at = Strings::last_index(before, "/**");
@@ -2051,18 +2065,150 @@ static Str declaration_stability_tag(Ast::SourceFile* sf, Ast::Node* decl) {
     }
     if (Strings::contains(region, "@stability unstable")) return "unstable";
     if (Strings::contains(region, "@stability experimental")) return "experimental";
+    if (Strings::contains(region, "@stability stable")) return "stable";
     return {};
 }
-static bool symbol_allowed(Slice<Str> allowed, Str module_name, Str sym_name) {
+static Str declaration_stability_tag_full(Ast::SourceFile* sf, Ast::Node* decl) {
+    auto tag = declaration_stability_tag(sf, decl);
+    if (tag.n) return tag;
+    if (decl && decl->kind == Ast::KindVariableDeclaration && decl->parent &&
+        decl->parent->kind == Ast::KindVariableDeclarationList && decl->parent->parent &&
+        decl->parent->parent->kind == Ast::KindVariableStatement) {
+        auto f2 = Ast::get_source_file_of_node(decl->parent->parent);
+        return declaration_stability_tag(f2 ? f2 : sf, decl->parent->parent);
+    }
+    return {};
+}
+struct StabilityInfo {
+    Str tag{};
+    Ast::Node* decl{};
+};
+static bool symbol_has_alias_declaration(Ast::Symbol* sym) {
+    if (!sym) return false;
+    for (auto d : sym->declarations())
+        if (d && Ast::is_alias_symbol_declaration(d)) return true;
+    return false;
+}
+static StabilityInfo declared_stability_of_symbol(Checker::Checker* c, Ast::Symbol* sym) {
+    StabilityInfo out{};
+    Collections::Set<Ast::Symbol*> seen{};
+    while (sym) {
+        if (seen.has(sym)) break;
+        seen.add(sym);
+        for (auto d : sym->declarations()) {
+            auto f = Ast::get_source_file_of_node(d);
+            auto tag = declaration_stability_tag_full(f, d);
+            if (tag.n) return StabilityInfo{tag, d};
+        }
+        if (!(sym->flags() & Ast::SymbolFlagsAlias)) break;
+        if (!symbol_has_alias_declaration(sym)) break;
+        Ast::Symbol* next = c->get_immediate_aliased_symbol(sym);
+        if (!next || next == sym) break;
+        sym = next;
+    }
+    return out;
+}
+static StabilityInfo stability_of_declaration(Ast::Node* decl) {
+    if (!decl) return {};
+    auto f = Ast::get_source_file_of_node(decl);
+    auto tag = declaration_stability_tag_full(f, decl);
+    return StabilityInfo{tag, tag.n ? decl : nullptr};
+}
+static Ast::Symbol* module_export_symbol(Checker::Checker* c, Ast::Symbol* module_symbol, Str name) {
+    if (!module_symbol || !name.n) return nullptr;
+    auto* exports = c->get_exports_of_module(module_symbol);
+    if (!exports) return nullptr;
+    return exports->get(name);
+}
+static Ast::Symbol* stability_resolve_alias(Checker::Checker* c, Ast::Symbol* sym) {
+    Collections::Set<Ast::Symbol*> seen{};
+    while (sym && (sym->flags() & Ast::SymbolFlagsAlias)) {
+        if (seen.has(sym)) return nullptr;
+        seen.add(sym);
+        if (!symbol_has_alias_declaration(sym)) return nullptr;
+        Ast::Symbol* next = c->get_immediate_aliased_symbol(sym);
+        if (!next || next == sym) break;
+        sym = next;
+    }
+    return sym;
+}
+static Ast::Symbol* stability_owning_export(Checker::Checker* c, Ast::Node* declaration, Ast::Symbol* module_symbol) {
+    for (auto node = declaration->parent; node; node = node->parent) {
+        auto sym = c->get_symbol_of_declaration(node);
+        if (!sym) continue;
+        if (auto ex = sym->export_symbol()) sym = ex;
+        if (module_export_symbol(c, module_symbol, sym->name()) == sym) return sym;
+    }
+    return nullptr;
+}
+static void stability_api_decision(Checker::Checker* c, Ast::Node* declaration, Slice<Str> allowed,
+                                   bool& allowed_out, Str& api_name_out) {
+    allowed_out = false;
+    api_name_out = {};
+    if (!declaration) return;
+    auto sf = Ast::get_source_file_of_node(declaration);
+    if (!sf) return;
+    Str mod = stability_module_name(sf->file_name());
+    if (!mod.n) return;
+    auto module_symbol = c->get_symbol_of_declaration(sf->as_node());
+    auto symbol = c->get_symbol_of_declaration(declaration);
+    if (symbol) {
+        if (auto ex = symbol->export_symbol()) symbol = ex;
+    }
+    if (module_symbol && !(symbol && module_export_symbol(c, module_symbol, symbol->name()) == symbol)) {
+        if (auto owner = stability_owning_export(c, declaration, module_symbol)) symbol = owner;
+    }
+    api_name_out = mod;
+    if (module_symbol && symbol && module_export_symbol(c, module_symbol, symbol->name()) == symbol)
+        api_name_out = api_name_out + Str("#") + symbol->name();
     for (auto entry : allowed) {
         int hash = Strings::index_byte(entry, '#');
-        Str mod = hash >= 0 ? entry.to(hash) : entry;
+        Str m = hash >= 0 ? entry.to(hash) : entry;
         Str mem = hash >= 0 ? entry.from(hash + 1) : Str{};
         if (hash < 0) {
-            if (mod.n && (module_name == mod || Strings::has_prefix(module_name, mod + Str("/")))) return true;
-        } else if (mod == module_name && mem == sym_name) return true;
+            if (m.n && (mod == m || Strings::has_prefix(mod, m + Str("/")))) {
+                allowed_out = true;
+                break;
+            }
+        } else if (mem.n && m == mod && module_symbol && symbol) {
+            auto exported = module_export_symbol(c, module_symbol, mem);
+            if (exported &&
+                (exported == symbol ||
+                 same_symbol(c, stability_resolve_alias(c, exported), stability_resolve_alias(c, symbol)))) {
+                allowed_out = true;
+                break;
+            }
+        }
     }
+}
+static bool symbol_has_declaration(Ast::Symbol* sym, Ast::Node* decl) {
+    if (!sym || !decl) return false;
+    for (auto d : sym->declarations())
+        if (d == decl) return true;
     return false;
+}
+static Ast::Symbol* stability_constant_alias_symbol(Checker::Checker* c, Ast::Symbol* sym) {
+    Collections::Set<Ast::Symbol*> seen{};
+    while (sym) {
+        if (seen.has(sym)) return sym;
+        seen.add(sym);
+        auto decl = sym->value_declaration();
+        if (!decl || decl->kind != Ast::KindVariableDeclaration || !decl->parent ||
+            decl->parent->kind != Ast::KindVariableDeclarationList ||
+            !(decl->parent->flags & Ast::NodeFlagsConst))
+            return sym;
+        auto init = decl->as_variable_declaration()->initializer;
+        if (!init) return sym;
+        auto next = c->get_symbol_at_location(Ast::skip_parentheses(init));
+        if (!next) return sym;
+        if (next->flags() & Ast::SymbolFlagsAlias) {
+            auto r = stability_resolve_alias(c, next);
+            if (!r) return sym;
+            next = r;
+        }
+        sym = next;
+    }
+    return nullptr;
 }
 static void run_stability_api(RuleContext& ctx, int mode) {
     Slice<Str>& allowed = mode == 1 ? ctx.opts->allowed_experimental : ctx.opts->allowed_unstable;
@@ -2070,54 +2216,43 @@ static void run_stability_api(RuleContext& ctx, int mode) {
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindIdentifier) continue;
         if (Ast::is_declaration_name_or_import_property_name(node)) continue;
-        auto pp = node->parent;
-        if (pp && ((Ast::is_qualified_name(pp) && pp->as_qualified_name()->left == node) ||
-                   (Ast::is_property_access_expression(pp) && pp->as_property_access_expression()->expression == node)))
-            continue;
-        auto raw_sym = ctx.c->get_symbol_at_location(node);
-        if (!raw_sym) continue;
-        Slice<Ast::Symbol*> candidates{};
-        candidates.push(raw_sym);
-        auto target = alias_target_of(ctx.c, raw_sym);
-        if (target && target != raw_sym) candidates.push(target);
-        Ast::Node* decl = nullptr;
-        Str tag{};
-        Ast::Symbol* decl_sym = raw_sym;
-        for (auto cand : candidates) {
-            for (auto d : cand->declarations()) {
-                auto f = Ast::get_source_file_of_node(d);
-                tag = declaration_stability_tag(f, d);
-                if (!tag.n && d->kind == Ast::KindVariableDeclaration) {
-                    auto list = d->parent;
-                    auto stmt = list ? list->parent : nullptr;
-                    if (stmt && stmt->kind == Ast::KindVariableStatement) {
-                        auto f2 = Ast::get_source_file_of_node(stmt);
-                        tag = declaration_stability_tag(f2, stmt);
-                    }
-                }
-                if (tag.n) { decl = d; decl_sym = cand; break; }
-                if (decl) break;
+        StabilityInfo info{};
+        Ast::Symbol* raw_sym = ctx.c->get_symbol_at_location(node);
+        Ast::Node* selected_decl = nullptr;
+        Ast::Node* callee = node;
+        if (auto p = node->parent; p && p->kind == Ast::KindPropertyAccessExpression &&
+                                   p->as_property_access_expression()->name() == node)
+            callee = p;
+        if (auto p2 = callee->parent; p2 && (p2->kind == Ast::KindCallExpression || p2->kind == Ast::KindNewExpression) &&
+                                      ((p2->kind == Ast::KindCallExpression)
+                                           ? p2->as_call_expression()->expression
+                                           : p2->as_new_expression()->expression) == callee) {
+            auto sig = ctx.c->get_resolved_signature(p2, nullptr, Checker::CheckModeNormal);
+            if (sig && sig->declaration()) {
+                selected_decl = sig->declaration();
+                info = stability_of_declaration(selected_decl);
             }
-            if (decl) break;
         }
-        if (!decl) continue;
-        if (tag != wanted) continue;
-        auto f = Ast::get_source_file_of_node(decl);
-        Str mod = stability_module_name(f->file_name());
-        if (!mod.n) continue;
-        Str sym_name = node->text();
-        if (!sym_name.n) sym_name = raw_sym->name();
-        if (!sym_name.n || sym_name[0] == '/') sym_name = decl_sym->name();
-        if (!sym_name.n || sym_name[0] == '/') {
-            auto decl_symbol = ctx.c->get_symbol_of_declaration(decl);
-            if (decl_symbol) sym_name = decl_symbol->name();
+        auto resolved_sym = raw_sym;
+        if (resolved_sym && (resolved_sym->flags() & Ast::SymbolFlagsAlias))
+            resolved_sym = ctx.c->resolve_alias(resolved_sym);
+        if (!selected_decl || (!symbol_has_declaration(raw_sym, selected_decl) &&
+                               !symbol_has_declaration(resolved_sym, selected_decl))) {
+            if (!info.tag.n) info = declared_stability_of_symbol(ctx.c, raw_sym);
+            if (!info.tag.n && resolved_sym && resolved_sym != raw_sym)
+                info = declared_stability_of_symbol(ctx.c, resolved_sym);
         }
-        Str api = mod + Str("#") + sym_name;
-        if (symbol_allowed(allowed, mod, sym_name)) continue;
+        if (info.tag != wanted) continue;
+        bool allowed_here = false;
+        Str api_name{};
+        stability_api_decision(ctx.c, info.decl, allowed, allowed_here, api_name);
+        if (allowed_here) continue;
+        Str name = api_name.n ? api_name : node->text();
         Str msg = mode == 1
-                      ? Str("`") + api + "` is an experimental API. effect(experimentalApiUsage)"
-                      : Str("`") + api + "` is an unstable API. Breaking changes may happen between versions. "
-                                              "effect(unstableApiUsage)";
+                      ? Str("`") + name + "` is an experimental API. effect(experimentalApiUsage)"
+                      : Str("`") + name +
+                            "` is an unstable API. Breaking changes may happen between versions. "
+                            "effect(unstableApiUsage)";
         add_hit(ctx, node, msg, mode == 1 ? 377135 : 377136);
     }
 }
