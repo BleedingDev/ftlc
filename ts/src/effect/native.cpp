@@ -8358,9 +8358,32 @@ static bool identifier_rooted_entity_name(Ast::Node* node) {
     while (node && node->kind == Ast::KindQualifiedName) node = node->as_qualified_name()->left;
     return node && node->kind == Ast::KindIdentifier;
 }
-static Ast::Node* parse_type_union_leaf(Ast::Node* node, Str* side_out, Ast::Node** helper_out) {
+static Ast::Symbol* type_union_entity_symbol(Checker::Checker* c, Ast::Node* node, int depth = 0) {
+    if (!node || depth > 32) return nullptr;
+    if (node->kind == Ast::KindIdentifier) {
+        auto sym = c->get_symbol_at_location(node);
+        if (!sym)
+            sym = c->resolve_name(node, node->text(),
+                                  Ast::SymbolFlagsValue | Ast::SymbolFlagsType | Ast::SymbolFlagsNamespace, nullptr,
+                                  false, false);
+        return alias_target_of(c, sym);
+    }
+    if (node->kind == Ast::KindQualifiedName) {
+        auto qn = node->as_qualified_name();
+        auto left = type_union_entity_symbol(c, qn->left, depth + 1);
+        if (!left) return nullptr;
+        Str member_name = qn->right ? qn->right->text() : Str{};
+        Ast::Symbol* member = nullptr;
+        if (auto exports = c->get_exports_of_module(left)) member = exports->get(member_name);
+        return alias_target_of(c, member);
+    }
+    return nullptr;
+}
+static Ast::Node* parse_type_union_leaf(Ast::Node* node, Str* side_out, Ast::Node** helper_out,
+                                      Ast::Node** helper_name_out) {
     if (!node) return nullptr;
     *helper_out = nullptr;
+    if (helper_name_out) *helper_name_out = nullptr;
     if (node->kind == Ast::KindTypeQuery) {
         auto q = node->as_type_query_node();
         if (q->type_arguments && len(q->type_arguments->nodes)) return nullptr;
@@ -8391,6 +8414,7 @@ static Ast::Node* parse_type_union_leaf(Ast::Node* node, Str* side_out, Ast::Nod
         if (!identifier_rooted_entity_name(q->expr_name)) return nullptr;
         *side_out = s;
         *helper_out = helper;
+        if (helper_name_out) *helper_name_out = r->type_name;
         return q->expr_name;
     }
     return nullptr;
@@ -8399,6 +8423,7 @@ static void rule_typeUnionToSchemaUnion(RuleContext& ctx) {
     if (ctx.sf->is_declaration_file) return;
     for (auto node : collect_nodes(ctx.sf)) {
         if (node->kind != Ast::KindTypeAliasDeclaration) continue;
+        if (node->flags & Ast::NodeFlagsReparsed) continue;
         auto alias = node->as_type_alias_declaration();
         if (node->flags & Ast::NodeFlagsAmbient) continue;
         if (alias->type_parameters && len(alias->type_parameters->nodes)) continue;
@@ -8412,26 +8437,24 @@ static void rule_typeUnionToSchemaUnion(RuleContext& ctx) {
         for (int i = 0; i < len(types); ++i) {
             Str side{};
             Ast::Node* helper = nullptr;
-            auto name = parse_type_union_leaf(types[i], &side, &helper);
+            Ast::Node* helper_name = nullptr;
+            auto name = parse_type_union_leaf(types[i], &side, &helper, &helper_name);
             if (!name) { ok = false; break; }
             if (i > 0 && side != common_side) { ok = false; break; }
             if (i == 0) common_side = side;
             if (helper) {
-                auto hsym = ctx.c->get_symbol_at_location(helper);
-                if (!hsym || !len(hsym->declarations())) { ok = false; break; }
-                // Helper must resolve to Schema module namespace.
                 bool helper_ok = false;
-                for (auto d : hsym->declarations()) {
-                    auto f = Ast::get_source_file_of_node(d);
-                    if (!f) continue;
-                    Str fn = f->file_name();
-                    if (Strings::contains(fn, "/node_modules/effect/") &&
-                        (Strings::contains(fn, "/Schema.") || Strings::contains(fn, "/Schema/")))
-                        helper_ok = true;
+                if (common_side == sstr("Type")) {
+                    helper_ok = is_effect_module_api(ctx.c, helper, "Schema", "Schema");
+                } else if (common_side == sstr("Encoded")) {
+                    helper_ok = is_effect_module_api(ctx.c, helper, "Schema", "Schema") ||
+                                is_effect_module_api(ctx.c, helper, "Schema", "Codec");
                 }
                 if (!helper_ok) { ok = false; break; }
+                auto hsym = type_union_entity_symbol(ctx.c, helper_name ? helper_name : helper);
+                if (!hsym || !len(hsym->declarations())) { ok = false; break; }
             }
-            auto sym = ctx.c->get_symbol_at_location(name);
+            auto sym = type_union_entity_symbol(ctx.c, name);
             if (!sym) { ok = false; break; }
             auto st = ctx.c->get_type_of_symbol(sym);
             SchemaParts sp;
