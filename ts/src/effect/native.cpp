@@ -968,6 +968,16 @@ static void rule_floatingEffect(RuleContext& ctx) {
         EffectParts strict;
         bool is_strict = strict_effect_type(c, t, strict);
         int s = error_start(ctx.sf, expr), e = error_end(ctx.sf, expr);
+        if (expr->kind == Ast::KindSatisfiesExpression) {
+            auto se = expr->as_satisfies_expression();
+            int from = se->expression ? se->expression->end() : s;
+            int to = se->type ? se->type->pos() : e;
+            Str text = ctx.sf->text();
+            if (to > text.n) to = text.n;
+            for (int i = from; i + 9 <= to; ++i) {
+                if (memcmp(text.p + i, "satisfies", 9) == 0) { s = i; break; }
+            }
+        }
         if (is_strict)
             ctx.add(s, e, "This Effect value is neither yielded nor used in an assignment. effect(floatingEffect)", 377001);
         else {
@@ -6016,20 +6026,55 @@ static void rule_globalErrorInEffectCatch(RuleContext& ctx) {
                 377022);
     }
 }
+static bool thunk_type_returns_promise(Checker::Checker* c, Checker::Type* t) {
+    for (auto m : union_members(t))
+        for (auto sig : c->get_signatures_of_type(m, Checker::SignatureKindCall)) {
+            auto rt = c->get_return_type_of_signature(sig);
+            if (rt && is_reference_to_global_promise(c, rt)) return true;
+        }
+    return false;
+}
 static void rule_lazyPromiseInEffectSync(RuleContext& ctx) {
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        auto call = node->as_call_expression();
-        if (!is_effect_api2(ctx.c, call->expression, "sync")) continue;
-        if (!call->arguments || len(call->arguments->nodes) != 1) continue;
-        LazyFn lazy{};
-        if (!parse_lazy_fn(call->arguments->nodes[0], LZ_THUNK, lazy)) continue;
-        auto t = ctx.c->get_type_of_expression(lazy.expr);
-        if (!t || !type_contains_promise(ctx.c, t)) continue;
-        add_hit(ctx, lazy.node,
+    auto report = [&](Ast::Node* location) {
+        add_hit(ctx, location,
                 "This `Effect.sync` thunk returns a Promise. Use `Effect.promise` or `Effect.tryPromise` to represent "
                 "async work. effect(lazyPromiseInEffectSync)",
                 377082);
+    };
+    for (auto node : collect_nodes(ctx.sf)) {
+        if (node->kind != Ast::KindCallExpression) continue;
+        auto call = node->as_call_expression();
+        if (is_effect_api2(ctx.c, call->expression, "sync") && call->arguments &&
+            len(call->arguments->nodes) == 1) {
+            auto arg = call->arguments->nodes[0];
+            auto t = type_at_node(ctx.c, arg);
+            if (!t) t = ctx.c->get_type_of_expression(arg);
+            if (thunk_type_returns_promise(ctx.c, t)) report(arg);
+        }
+        Ast::Node* subject = nullptr;
+        auto steps = flows_at(ctx.c, node, subject);
+        for (int i = 0; i < len(steps); ++i) {
+            auto& st = steps[i];
+            if (len(st.args) != 0 || step_has_explicit_type_args(st)) continue;
+            if (!is_effect_api2(ctx.c, st.callee, "sync")) continue;
+            Checker::Type* t = nullptr;
+            Ast::Node* location = st.callee;
+            if (i == 0) {
+                location = subject;
+                t = type_at_node(ctx.c, subject);
+                if (!t) t = ctx.c->get_type_of_expression(subject);
+            } else {
+                auto& prev = steps[i - 1];
+                if (prev.call) {
+                    t = ctx.c->get_type_of_expression(prev.call);
+                } else if (prev.callee) {
+                    auto pt = ctx.c->get_type_of_expression(prev.callee);
+                    auto sigs = pt ? ctx.c->get_signatures_of_type(pt, Checker::SignatureKindCall) : Slice<Checker::Signature*>{};
+                    if (len(sigs) > 0) t = ctx.c->get_return_type_of_signature(sigs[0]);
+                }
+            }
+            if (thunk_type_returns_promise(ctx.c, t)) report(location);
+        }
     }
 }
 static bool metric_update_call(Checker::Checker* c, Ast::Node* node, Ast::Node*& metric, Ast::Node*& input) {
