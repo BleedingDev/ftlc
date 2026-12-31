@@ -153,7 +153,8 @@ Fields parse(Str text) {
                  {"exports", &Fields::exports},
                  {"dependencies", &Fields::dependencies},
                  {"peerDependencies", &Fields::peer_dependencies},
-                 {"optionalDependencies", &Fields::optional_dependencies}};
+                 {"optionalDependencies", &Fields::optional_dependencies},
+                 {"devDependencies", &Fields::dev_dependencies}};
     Json j{text};
     Fields f;
     j.object([&](Str k) {

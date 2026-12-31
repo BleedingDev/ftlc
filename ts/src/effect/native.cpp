@@ -9340,8 +9340,1371 @@ static bool is_narrowable_reference(Ast::Node* node) {
         default: return false;
     }
 }
+// ---------------------------------------------------------------------------
+// Native port of Effect's piping-flow analysis and missedPipeableOpportunity.
+
+static bool pflow_ref_react_hook_name(Str name) {
+    if (name.n < 4 || name[0] != 'u' || name[1] != 's' || name[2] != 'e') return false;
+    char c = name[3];
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+static Str pflow_reference_node_name(Ast::Node* node) {
+    node = skip_parens(node);
+    if (!node) return {};
+    if (node->kind == Ast::KindIdentifier) return node->text();
+    if (node->kind == Ast::KindPropertyAccessExpression) {
+        auto pa = node->as_property_access_expression();
+        return pa->name() ? pa->name()->text() : Str{};
+    }
+    return {};
+}
+static bool pflow_references_react(Checker::Checker* c) {
+    static thread_local Checker::Checker* cached_checker = nullptr;
+    static thread_local bool cached_value = false;
+    if (cached_checker == c) return cached_value;
+    bool result = false;
+    if (c && c->program) {
+        auto dep_has = [](PackageJson::JSONValue& v, Str key) {
+            return v.type == PackageJson::JSONValueTypeObject && v.members && v.members->has(key);
+        };
+        Str react = sstr("react");
+        Str types_react = sstr("@types/react");
+        for (auto sf : c->program->get_source_files()) {
+            if (!sf) continue;
+            auto meta = c->program->get_source_file_meta_data(sf->path_key());
+            if (meta.package_json_directory == "") continue;
+            auto pkg_path = meta.package_json_directory.resolve_file("package.json");
+            auto info = c->program->get_package_json_info(pkg_path);
+            if (!info || !info->contents) continue;
+            auto* pkg = info->contents;
+            if (pkg->name.type != PackageJson::JSONValueTypeString) continue;
+            Str name = pkg->name.text;
+            bool installed = Strings::contains(sf->file_name(), "/node_modules/");
+            if (name == react || name == types_react || dep_has(pkg->dependencies, react) ||
+                dep_has(pkg->peer_dependencies, react) || dep_has(pkg->optional_dependencies, react) ||
+                (!installed && dep_has(pkg->dev_dependencies, react))) {
+                result = true;
+                break;
+            }
+        }
+    }
+    cached_checker = c;
+    cached_value = result;
+    return result;
+}
+static bool pflow_is_fixed_binding(Checker::Checker* c, Ast::Symbol* sym) {
+    if (!sym) return false;
+    sym = alias_target_of(c, sym);
+    if (!sym) return false;
+    if (sym->flags() & (Ast::SymbolFlagsFunction | Ast::SymbolFlagsClass | Ast::SymbolFlagsEnum |
+                        Ast::SymbolFlagsValueModule))
+        return true;
+    return c->is_constant_variable(sym);
+}
+static bool pflow_is_side_effect_free(Ast::Node* node) {
+    if (!node) return false;
+    switch (node->kind) {
+        case Ast::KindIdentifier:
+        case Ast::KindThisKeyword:
+        case Ast::KindStringLiteral:
+        case Ast::KindNumericLiteral:
+        case Ast::KindBigIntLiteral:
+        case Ast::KindNoSubstitutionTemplateLiteral:
+        case Ast::KindTrueKeyword:
+        case Ast::KindFalseKeyword:
+        case Ast::KindNullKeyword:
+        case Ast::KindArrowFunction:
+        case Ast::KindFunctionExpression: return true;
+        case Ast::KindPropertyAccessExpression:
+            return pflow_is_side_effect_free(node->as_property_access_expression()->expression);
+        case Ast::KindParenthesizedExpression:
+            return pflow_is_side_effect_free(node->as_parenthesized_expression()->expression);
+        default: return false;
+    }
+}
+static bool pflow_has_fixed_value(Checker::Checker* c, Ast::Node* node);
+static bool pflow_has_fixed_value(Checker::Checker* c, Ast::Node* node) {
+    node = skip_parens(node);
+    if (!node) return false;
+    switch (node->kind) {
+        case Ast::KindStringLiteral:
+        case Ast::KindNumericLiteral:
+        case Ast::KindBigIntLiteral:
+        case Ast::KindNoSubstitutionTemplateLiteral:
+        case Ast::KindTrueKeyword:
+        case Ast::KindFalseKeyword:
+        case Ast::KindNullKeyword:
+        case Ast::KindArrowFunction:
+        case Ast::KindFunctionExpression: return true;
+        case Ast::KindIdentifier:
+            return pflow_is_fixed_binding(c, c->get_symbol_at_location(node));
+        case Ast::KindPropertyAccessExpression: {
+            auto pa = node->as_property_access_expression();
+            if ((node->flags & Ast::NodeFlagsOptionalChain) || !Ast::is_entity_name_expression(pa->expression))
+                return false;
+            auto sym = c->get_symbol_at_location(pa->expression);
+            auto ns = alias_target_of(c, sym);
+            if (!ns || !(ns->flags() & (Ast::SymbolFlagsValueModule | Ast::SymbolFlagsNamespaceModule))) return false;
+            auto member = pa->name() ? c->get_symbol_at_location(pa->name()) : nullptr;
+            return pflow_is_fixed_binding(c, member);
+        }
+        case Ast::KindObjectLiteralExpression: {
+            auto obj = node->as_object_literal_expression();
+            if (!obj->properties) return true;
+            for (auto property : obj->properties->nodes) {
+                if (!property) continue;
+                auto name = property->name();
+                if (name && name->kind == Ast::KindComputedPropertyName) return false;
+                switch (property->kind) {
+                    case Ast::KindPropertyAssignment: {
+                        auto pa = property->as_property_assignment();
+                        if (!pa->initializer || !pflow_has_fixed_value(c, pa->initializer)) return false;
+                        break;
+                    }
+                    case Ast::KindShorthandPropertyAssignment: {
+                        auto sym = name ? c->get_symbol_at_location(name) : nullptr;
+                        if (!pflow_is_fixed_binding(c, sym)) return false;
+                        break;
+                    }
+                    case Ast::KindMethodDeclaration: break;
+                    default: return false;
+                }
+            }
+            return true;
+        }
+        default: return false;
+    }
+}
+
+enum PFlowKind { PF_Pipe, PF_Pipeable, PF_DataFirst, PF_DataLast, PF_Call, PF_CallWithOptionals };
+static bool pflow_is_nested_call_kind(PFlowKind k) {
+    return k == PF_Call || k == PF_DataFirst || k == PF_DataLast;
+}
+
+struct PFlowStep {
+    PFlowKind kind{};
+    Ast::Node* callee{};
+    Ast::Node* call{};       // call node for Call/DataFirst/DataLast/CallWithOptionals
+    Ast::Node* pipe_call{};  // enclosing pipe call for Pipe/Pipeable steps
+    int pipe_index{};
+    Slice<Ast::Node*> args{};
+    bool has_args{};
+    bool out_resolved{};
+    Checker::Type* out_type{};
+};
+struct PFlow {
+    Ast::Node* node{};
+    Ast::Node* subject{};
+    Slice<PFlowStep> steps{};
+};
+
+static Checker::Signature* pflow_raw_signature(Checker::Signature* sig) {
+    while (sig && sig->target) sig = sig->target;
+    return sig;
+}
+static bool pflow_same_symbol_reference(Checker::Checker* c, Ast::Symbol* a, Ast::Symbol* b) {
+    return a && b && c->get_symbol_if_same_reference(a, b) != nullptr;
+}
+static Slice<Checker::Type*> pflow_type_arguments_for_resolved_signature(Checker::Checker* c,
+                                                                          Checker::Signature* sig) {
+    Slice<Checker::Type*> out{};
+    if (!sig || !sig->mapper) return out;
+    auto type_params = sig->target ? sig->target->type_parameters() : sig->type_parameters();
+    if (!len(type_params)) return out;
+    for (auto tp : type_params) out.push(sig->mapper->map(tp));
+    return out;
+}
+static bool pflow_symbol_is_optional(Ast::Symbol* sym) {
+    return sym && (sym->flags() & Ast::SymbolFlagsOptional);
+}
+static bool pflow_is_likely_self_parameter(Ast::Symbol* sym) {
+    if (!sym) return false;
+    Str name = sym->name();
+    // lowercase prefix check (Go strings.ToLower on ASCII names)
+    char buf[8];
+    int n = name.n < (int)sizeof(buf) - 1 ? name.n : (int)sizeof(buf) - 1;
+    for (int i = 0; i < n; ++i) {
+        char ch = name[i];
+        if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+        buf[i] = ch;
+    }
+    buf[n] = 0;
+    Str lower(buf, n);
+    if (lower == sstr("this")) return true;
+    if (lower.n >= 4 && lower[0] == 's' && lower[1] == 'e' && lower[2] == 'l' && lower[3] == 'f') return true;
+    return false;
+}
+
+// --- signature shape comparison (ported from ets_typeparser pipeable_signature_shape) ---
+
+static bool pflow_is_no_infer_type(Checker::Type* t) {
+    if (!t || !(t->flags_ & Checker::TypeFlagsSubstitution)) return false;
+    auto st = t->as_substitution_type();
+    return st->constraint && (st->constraint->flags_ & Checker::TypeFlagsUnknown);
+}
+static bool pflow_is_type_parameter_type_node(Checker::Checker* c, Ast::Node* node, Ast::Symbol* binder) {
+    if (!node || node->kind != Ast::KindTypeReference) return false;
+    auto reference = node->as_type_reference_node();
+    if (reference->type_arguments) return false;
+    auto symbol = reference->type_name ? c->get_symbol_at_location(reference->type_name) : nullptr;
+    return pflow_same_symbol_reference(c, symbol, binder);
+}
+static bool pflow_is_numeric_literal_type_node(Ast::Node* node, const char* value) {
+    if (!node || node->kind != Ast::KindLiteralType) return false;
+    auto literal = node->as_literal_type_node()->literal;
+    return literal && literal->kind == Ast::KindNumericLiteral && literal->text() == sstr(value);
+}
+static bool pflow_is_no_infer_alias_declaration(Checker::Checker* c, Ast::Node* decl) {
+    if (!decl || decl->kind != Ast::KindTypeAliasDeclaration) return false;
+    auto alias_decl = decl->as_type_alias_declaration();
+    if (!alias_decl->type_parameters || len(alias_decl->type_parameters->nodes) != 1) return false;
+    auto body = alias_decl->type;
+    if (!body) return false;
+    if (body->kind == Ast::KindIntrinsicKeyword) return true;
+    if (body->kind != Ast::KindIndexedAccessType) return false;
+    auto indexed = body->as_indexed_access_type_node();
+    auto object_type = indexed->object_type;
+    auto index_type = indexed->index_type;
+    if (!object_type || object_type->kind != Ast::KindTupleType || !index_type ||
+        index_type->kind != Ast::KindConditionalType)
+        return false;
+    auto tuple = object_type->as_tuple_type_node();
+    if (!tuple->elements || len(tuple->elements->nodes) != 1) return false;
+    auto type_parameter = alias_decl->type_parameters->nodes[0];
+    auto builder_name = type_parameter ? type_parameter->name() : nullptr;
+    auto binder = builder_name ? c->get_symbol_at_location(builder_name) : nullptr;
+    auto conditional = index_type->as_conditional_type_node();
+    return binder && conditional->extends_type && conditional->extends_type->kind == Ast::KindAnyKeyword &&
+           pflow_is_numeric_literal_type_node(conditional->true_type, "0") && conditional->false_type &&
+           conditional->false_type->kind == Ast::KindNeverKeyword &&
+           pflow_is_type_parameter_type_node(c, tuple->elements->nodes[0], binder) &&
+           pflow_is_type_parameter_type_node(c, conditional->check_type, binder);
+}
+static Checker::Type* pflow_no_infer_base_type(Checker::Checker* c, Checker::Type* t) {
+    if (!t) return nullptr;
+    if (pflow_is_no_infer_type(t)) return t->as_substitution_type()->base_type;
+    if (t->alias && len(t->alias->type_arguments_) == 1) {
+        auto sym = t->alias->symbol_;
+        if (sym) {
+            for (auto decl : sym->declarations()) {
+                if (pflow_is_no_infer_alias_declaration(c, decl)) return t->alias->type_arguments_[0];
+            }
+        }
+    }
+    return nullptr;
+}
+static Checker::Type* pflow_non_distributed_type_parameter(Checker::Type* t) {
+    if (t && (t->flags_ & Checker::TypeFlagsTypeParameter)) {
+        auto tp = t->as_type_parameter();
+        if (tp->is_distributed) return tp->constraint;
+    }
+    return t;
+}
+static Checker::Type* pflow_self_type_ignoring_guard(Checker::Checker* c, Checker::Type* t) {
+    if (t && (t->flags_ & Checker::TypeFlagsConditional) && !t->alias) {
+        return c->get_false_type_from_conditional_type(t);
+    }
+    return t;
+}
+
+struct PFlowTypePair { Checker::Type* left{}; Checker::Type* right{}; };
+
+struct PFlowShapeMatcher {
+    Checker::Checker* c{};
+    Slice<PFlowTypePair> l2r{};
+    Slice<PFlowTypePair> r2l{};
+    Slice<Checker::Type*> left_binders{};
+    Slice<Checker::Type*> right_binders{};
+    Slice<PFlowTypePair> active{};
+    int work{};
+    int union_search{};
+    bool self_dual{};
+    bool instantiated{};
+    Checker::Type* extra_binder{};
+    Checker::Type* extra_binder_target{};
+    bool extra_binder_matches_any{};
+
+    bool has_binder(Slice<Checker::Type*> list, Checker::Type* t) {
+        for (auto x : list)
+            if (x == t) return true;
+        return false;
+    }
+    Checker::Type* find_map(Slice<PFlowTypePair> list, Checker::Type* k) {
+        for (auto& p : list)
+            if (p.left == k) return p.right;
+        return nullptr;
+    }
+    bool has_pair(Slice<PFlowTypePair> list, Checker::Type* a, Checker::Type* b) {
+        for (auto& p : list)
+            if (p.left == a && p.right == b) return true;
+        return false;
+    }
+    PFlowShapeMatcher clone() {
+        PFlowShapeMatcher m;
+        m.c = c;
+        for (auto p : l2r) m.l2r.push(p);
+        for (auto p : r2l) m.r2l.push(p);
+        for (auto p : left_binders) m.left_binders.push(p);
+        for (auto p : right_binders) m.right_binders.push(p);
+        for (auto p : active) m.active.push(p);
+        m.work = work;
+        m.union_search = union_search;
+        m.self_dual = self_dual;
+        m.instantiated = instantiated;
+        m.extra_binder = extra_binder;
+        m.extra_binder_target = extra_binder_target;
+        m.extra_binder_matches_any = extra_binder_matches_any;
+        return m;
+    }
+    void commit(PFlowShapeMatcher& b) {
+        l2r = b.l2r;
+        r2l = b.r2l;
+        left_binders = b.left_binders;
+        right_binders = b.right_binders;
+        extra_binder = b.extra_binder;
+        extra_binder_target = b.extra_binder_target;
+    }
+    void register_binders(Slice<Checker::Type*> types, bool left) {
+        for (auto t : types) {
+            if (!t || !(t->flags_ & Checker::TypeFlagsTypeParameter)) continue;
+            auto& list = left ? left_binders : right_binders;
+            if (!has_binder(list, t)) list.push(t);
+        }
+    }
+    bool compare_type(Checker::Checker* c, Checker::Type* left, Checker::Type* right, int depth);
+    bool compare_type_active(Checker::Checker* c, Checker::Type* left, Checker::Type* right, int depth);
+    bool compare_parameter(Checker::Checker* c, Ast::Symbol* left, bool left_rest, Ast::Symbol* right,
+                           bool right_rest, int depth);
+    bool compare_subject_parameter(Checker::Checker* c, Ast::Symbol* left, Ast::Symbol* right);
+    bool compare_type_list(Checker::Checker* c, Slice<Checker::Type*> left, Slice<Checker::Type*> right, int depth);
+    bool compare_union(Checker::Checker* c, Slice<Checker::Type*> left, Slice<Checker::Type*> right, int depth);
+    bool compare_union_at(Checker::Checker* c, Slice<Checker::Type*> left, Slice<Checker::Type*> right,
+                          Slice<bool> used, int index, int depth);
+    bool compare_object(Checker::Checker* c, Checker::Type* left, Checker::Type* right, int depth);
+    bool compare_anonymous_object(Checker::Checker* c, Checker::Type* left, Checker::Type* right, int depth);
+    bool compare_signature(Checker::Checker* c, Checker::Signature* left, Checker::Signature* right, int depth);
+    bool compare_type_parameter(Checker::Checker* c, Checker::Type* left, Checker::Type* right);
+    bool validate_binders(Checker::Checker* c);
+    bool compare_optional_type(Checker::Checker* c, Checker::Type* left, Checker::Type* right);
+    bool compare_optional_type_at(Checker::Checker* c, Checker::Type* left, Checker::Type* right, int depth);
+};
+
+static bool pflow_same_optional_symbol(Checker::Checker* c, Ast::Symbol* left, Ast::Symbol* right) {
+    if (!left || !right) return left == right;
+    return pflow_same_symbol_reference(c, left, right);
+}
+
+bool PFlowShapeMatcher::compare_optional_type_at(Checker::Checker* c, Checker::Type* left, Checker::Type* right, int depth) {
+    if (!left || !right) return left == right;
+    return compare_type(c, left, right, depth + 1);
+}
+bool PFlowShapeMatcher::compare_optional_type(Checker::Checker* c, Checker::Type* left, Checker::Type* right) {
+    return compare_optional_type_at(c, left, right, 0);
+}
+
+bool PFlowShapeMatcher::compare_type_parameter(Checker::Checker* c, Checker::Type* left, Checker::Type* right) {
+    if (right == extra_binder) return false;
+    bool left_local = has_binder(left_binders, left);
+    bool right_local = has_binder(right_binders, right);
+    if (left_local || right_local) {
+        if (!left_local || !right_local) return false;
+        if (auto mapped = find_map(l2r, left)) return mapped == right;
+        if (auto mapped = find_map(r2l, right)) return mapped == left;
+        l2r.push(PFlowTypePair{left, right});
+        r2l.push(PFlowTypePair{right, left});
+        return true;
+    }
+    return left == right || pflow_same_symbol_reference(c, left->symbol(), right->symbol());
+}
+
+bool PFlowShapeMatcher::compare_parameter(Checker::Checker* c, Ast::Symbol* left, bool left_rest, Ast::Symbol* right,
+                                          bool right_rest, int depth) {
+    if (!left || !right) return false;
+    if (left_rest != right_rest || pflow_symbol_is_optional(left) != pflow_symbol_is_optional(right)) return false;
+    return compare_type(c, c->get_type_of_symbol(left), c->get_type_of_symbol(right), depth + 1);
+}
+
+bool PFlowShapeMatcher::compare_subject_parameter(Checker::Checker* c, Ast::Symbol* left, Ast::Symbol* right) {
+    if (!self_dual) return compare_parameter(c, left, false, right, false, 0);
+    if (!left || !right) return false;
+    if (pflow_symbol_is_optional(left) != pflow_symbol_is_optional(right))
+        return compare_parameter(c, left, false, right, false, 0);
+    auto right_symbol_type = c->get_type_of_symbol(right);
+    auto right_type = pflow_self_type_ignoring_guard(c, right_symbol_type);
+    auto left_type = c->get_type_of_symbol(left);
+    return compare_type(c, left_type, right_type, 1);
+}
+
+bool PFlowShapeMatcher::compare_type_list(Checker::Checker* c, Slice<Checker::Type*> left, Slice<Checker::Type*> right,
+                                          int depth) {
+    if (len(left) != len(right)) return false;
+    for (int i = 0; i < len(left); ++i)
+        if (!compare_type(c, left[i], right[i], depth + 1)) return false;
+    return true;
+}
+
+bool PFlowShapeMatcher::compare_union_at(Checker::Checker* c, Slice<Checker::Type*> left, Slice<Checker::Type*> right,
+                                         Slice<bool> used, int index, int depth) {
+    if (index == len(left)) return true;
+    for (int ri = 0; ri < len(right); ++ri) {
+        if (used[ri]) continue;
+        if (++union_search > 128) return false;
+        PFlowShapeMatcher branch = clone();
+        if (!branch.compare_type(c, left[index], right[ri], depth + 1)) continue;
+        Slice<bool> next_used{};
+        for (int k = 0; k < len(used); ++k) next_used.push(used[k]);
+        next_used[ri] = true;
+        if (branch.compare_union_at(c, left, right, next_used, index + 1, depth + 1)) {
+            commit(branch);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PFlowShapeMatcher::compare_union(Checker::Checker* c, Slice<Checker::Type*> left, Slice<Checker::Type*> right,
+                                      int depth) {
+    if (len(left) != len(right)) return false;
+    Slice<bool> used{};
+    for (int i = 0; i < len(right); ++i) used.push(false);
+    return compare_union_at(c, left, right, used, 0, depth + 1);
+}
+
+bool PFlowShapeMatcher::compare_signature(Checker::Checker* c, Checker::Signature* left, Checker::Signature* right,
+                                          int depth) {
+    if (!left || !right) return false;
+    if (Checker::signature_has_rest_parameter(left) != Checker::signature_has_rest_parameter(right) ||
+        left->min_argument_count != right->min_argument_count ||
+        (c->get_type_predicate_of_signature(left) || c->get_type_predicate_of_signature(right)))
+        return false;
+    register_binders(left->type_parameters(), true);
+    register_binders(right->type_parameters(), false);
+    auto lp = left->parameters;
+    auto rp = right->parameters;
+    if (len(lp) != len(rp)) return false;
+    auto lthis = left->this_parameter();
+    auto rthis = right->this_parameter();
+    if ((lthis != nullptr) != (rthis != nullptr)) return false;
+    if (lthis && !compare_parameter(c, lthis, false, rthis, false, depth + 1)) return false;
+    for (int i = 0; i < len(lp); ++i) {
+        if (!compare_parameter(c, lp[i], i == len(lp) - 1 && Checker::signature_has_rest_parameter(left), rp[i],
+                               i == len(rp) - 1 && Checker::signature_has_rest_parameter(right), depth + 1))
+            return false;
+    }
+    auto lret = c->get_return_type_of_signature(left);
+    auto rret = c->get_return_type_of_signature(right);
+    return compare_type(c, lret, rret, depth + 1);
+}
+
+bool PFlowShapeMatcher::compare_anonymous_object(Checker::Checker* c, Checker::Type* left, Checker::Type* right,
+                                                 int depth) {
+    auto lp = c->get_properties_of_type(left);
+    auto rp = c->get_properties_of_type(right);
+    if (len(lp) != len(rp)) return false;
+    for (auto lprop : lp) {
+        if (!lprop) continue;
+        Ast::Symbol* rprop = nullptr;
+        for (auto cand : rp) {
+            if (!cand) continue;
+            if (cand->name() == lprop->name()) {
+                if (rprop) return false;
+                rprop = cand;
+            }
+        }
+        if (!rprop) return false;
+        if (pflow_symbol_is_optional(lprop) != pflow_symbol_is_optional(rprop) ||
+            c->is_readonly_symbol(lprop) != c->is_readonly_symbol(rprop))
+            return false;
+        if (!compare_type(c, c->get_type_of_symbol(lprop), c->get_type_of_symbol(rprop), depth + 1)) return false;
+    }
+    auto li = c->get_index_infos_of_type(left);
+    auto ri = c->get_index_infos_of_type(right);
+    if (len(li) != len(ri)) return false;
+    for (int i = 0; i < len(li); ++i) {
+        if (!li[i] || !ri[i]) return false;
+        if (li[i]->is_readonly != ri[i]->is_readonly ||
+            !compare_type(c, li[i]->key_type, ri[i]->key_type, depth + 1) ||
+            !compare_type(c, li[i]->value_type, ri[i]->value_type, depth + 1))
+            return false;
+    }
+    if (len(c->get_signatures_of_type(left, Checker::SignatureKindConstruct)) != 0 ||
+        len(c->get_signatures_of_type(right, Checker::SignatureKindConstruct)) != 0)
+        return false;
+    auto lc = c->get_signatures_of_type(left, Checker::SignatureKindCall);
+    auto rc = c->get_signatures_of_type(right, Checker::SignatureKindCall);
+    if (len(lc) != len(rc)) return false;
+    for (int i = 0; i < len(lc); ++i) {
+        if (!instantiated && (lc[i]->target || rc[i]->target)) return false;
+        if (!compare_signature(c, lc[i], rc[i], depth + 1)) return false;
+    }
+    return true;
+}
+
+bool PFlowShapeMatcher::compare_object(Checker::Checker* c, Checker::Type* left, Checker::Type* right, int depth) {
+    auto lf = left->object_flags();
+    auto rf = right->object_flags();
+    bool lmapped = (lf & Checker::ObjectFlagsMapped) != 0;
+    bool rmapped = (rf & Checker::ObjectFlagsMapped) != 0;
+    if (lmapped || rmapped) {
+        if (!lmapped || !rmapped) return false;
+        auto lmap = left->as_mapped_type();
+        auto rmap = right->as_mapped_type();
+        return lmap && rmap && lmap->declaration == rmap->declaration;
+    }
+    if ((lf & (Checker::ObjectFlagsReverseMapped | Checker::ObjectFlagsEvolvingArray |
+               Checker::ObjectFlagsInstantiationExpressionType)) ||
+        (rf & (Checker::ObjectFlagsReverseMapped | Checker::ObjectFlagsEvolvingArray |
+               Checker::ObjectFlagsInstantiationExpressionType)))
+        return false;
+    bool lref = (lf & Checker::ObjectFlagsReference) != 0;
+    bool rref = (rf & Checker::ObjectFlagsReference) != 0;
+    if (lref || rref) {
+        if (!lref || !rref) return false;
+        auto lt = left->target();
+        auto rt = right->target();
+        if (!(lt == rt || pflow_same_symbol_reference(c, lt ? lt->symbol() : nullptr, rt ? rt->symbol() : nullptr)))
+            return false;
+        return compare_type_list(c, c->get_type_arguments(left), c->get_type_arguments(right), depth + 1);
+    }
+    bool lanon = (lf & Checker::ObjectFlagsAnonymous) != 0;
+    bool ranon = (rf & Checker::ObjectFlagsAnonymous) != 0;
+    if (!lanon || !ranon)
+        return !lanon && !ranon && pflow_same_symbol_reference(c, left->symbol(), right->symbol());
+    return compare_anonymous_object(c, left, right, depth + 1);
+}
+
+bool PFlowShapeMatcher::compare_type_active(Checker::Checker* c, Checker::Type* left, Checker::Type* right, int depth) {
+    if (left->alias || right->alias) {
+        if (!left->alias || !right->alias) return false;
+        return pflow_same_symbol_reference(c, left->alias->symbol_, right->alias->symbol_) &&
+               compare_type_list(c, Slice<Checker::Type*>(left->alias->type_arguments_),
+                                 Slice<Checker::Type*>(right->alias->type_arguments_), depth + 1);
+    }
+    bool lb = (left->flags_ & Checker::TypeFlagsTypeParameter) != 0;
+    bool rb = (right->flags_ & Checker::TypeFlagsTypeParameter) != 0;
+    if (lb || rb) return lb && rb && compare_type_parameter(c, left, right);
+    if (left->flags_ != right->flags_) return false;
+    auto flags = left->flags();
+    if (flags & Checker::TypeFlagsUnion) return compare_union(c, left->types(), right->types(), depth + 1);
+    if (flags & Checker::TypeFlagsIntersection)
+        return compare_type_list(c, left->types(), right->types(), depth + 1);
+    if (flags & Checker::TypeFlagsConditional) {
+        auto lc = left->as_conditional_type();
+        auto rc = right->as_conditional_type();
+        if (!lc || !rc) return false;
+        return compare_type(c, lc->check_type, rc->check_type, depth + 1) &&
+               compare_type(c, lc->extends_type, rc->extends_type, depth + 1) &&
+               compare_type(c, c->get_true_type_from_conditional_type(left),
+                            c->get_true_type_from_conditional_type(right), depth + 1) &&
+               compare_type(c, c->get_false_type_from_conditional_type(left),
+                            c->get_false_type_from_conditional_type(right), depth + 1);
+    }
+    if (flags & Checker::TypeFlagsIndexedAccess) {
+        auto li = left->as_indexed_access_type();
+        auto ri = right->as_indexed_access_type();
+        return li && ri && compare_type(c, li->object_type, ri->object_type, depth + 1) &&
+               compare_type(c, li->index_type, ri->index_type, depth + 1);
+    }
+    if (flags & Checker::TypeFlagsIndex) {
+        auto li = left->as_index_type();
+        auto ri = right->as_index_type();
+        return li && ri && compare_type(c, li->target_, ri->target_, depth + 1);
+    }
+    if (flags & Checker::TypeFlagsTemplateLiteral) {
+        auto lt = left->as_template_literal_type();
+        auto rt = right->as_template_literal_type();
+        if (!lt || !rt || len(lt->texts) != len(rt->texts) || len(lt->types_) != len(rt->types_)) return false;
+        for (int i = 0; i < len(lt->texts); ++i)
+            if (lt->texts[i] != rt->texts[i]) return false;
+        return compare_type_list(c, Slice<Checker::Type*>(lt->types_), Slice<Checker::Type*>(rt->types_), depth + 1);
+    }
+    if (flags & Checker::TypeFlagsStringMapping) {
+        auto ls = left->as_string_mapping_type();
+        auto rs = right->as_string_mapping_type();
+        return ls && rs && pflow_same_symbol_reference(c, left->symbol(), right->symbol()) &&
+               compare_type(c, ls->target_, rs->target_, depth + 1);
+    }
+    if (flags & Checker::TypeFlagsSubstitution) {
+        auto ls = left->as_substitution_type();
+        auto rs = right->as_substitution_type();
+        return ls && rs && compare_type(c, ls->base_type, rs->base_type, depth + 1) &&
+               compare_type(c, ls->constraint, rs->constraint, depth + 1);
+    }
+    if (flags & Checker::TypeFlagsObject) return compare_object(c, left, right, depth + 1);
+    if (flags & Checker::TypeFlagsLiteral) {
+        auto ll = left->as_literal_type();
+        auto rl = right->as_literal_type();
+        return ll && rl && ll->value == rl->value &&
+               pflow_same_optional_symbol(c, left->symbol(), right->symbol());
+    }
+    if ((flags & Checker::TypeFlagsUniqueESSymbol) || (flags & Checker::TypeFlagsEnum))
+        return pflow_same_symbol_reference(c, left->symbol(), right->symbol());
+    return (flags & Checker::TypeFlagsSingleton) != 0;
+}
+
+bool PFlowShapeMatcher::compare_type(Checker::Checker* c, Checker::Type* left, Checker::Type* right, int depth) {
+    left = pflow_non_distributed_type_parameter(left);
+    right = pflow_non_distributed_type_parameter(right);
+    if (left == right) return left != nullptr;
+    if (!left || !right) return false;
+    if (depth > 64) return false;
+    if (++work > 4096) return false;
+    if (auto base = pflow_no_infer_base_type(c, left)) return compare_type(c, base, right, depth + 1);
+    if (auto base = pflow_no_infer_base_type(c, right)) return compare_type(c, left, base, depth + 1);
+    if (self_dual && !(left->flags_ & Checker::TypeFlagsTypeParameter) &&
+        (right->flags_ & Checker::TypeFlagsTypeParameter) && has_binder(right_binders, right) &&
+        !find_map(r2l, right)) {
+        if (extra_binder_matches_any) return extra_binder == right;
+        if (extra_binder) return extra_binder == right && extra_binder_target == left;
+        extra_binder = right;
+        extra_binder_target = left;
+        return true;
+    }
+    PFlowTypePair pair{left, right};
+    if (has_pair(active, left, right)) return true;
+    active.push(pair);
+    bool result = compare_type_active(c, left, right, depth);
+    for (int i = len(active) - 1; i >= 0; --i)
+        if (active[i].left == left && active[i].right == right) {
+            for (int j = i; j < len(active) - 1; ++j) active[j] = active[j + 1];
+            active.pop();
+            break;
+        }
+    return result;
+}
+
+bool PFlowShapeMatcher::validate_binders(Checker::Checker* c) {
+    int extra_count = extra_binder ? 1 : 0;
+    if (len(left_binders) != len(right_binders) - extra_count || len(l2r) != len(left_binders)) return false;
+    if (self_dual) {
+        if (!extra_binder) return false;
+        if (c->get_constraint_of_type_parameter(extra_binder) || c->get_default_from_type_parameter(extra_binder))
+            return false;
+    }
+    PFlowShapeMatcher bounds = clone();
+    bounds.extra_binder_matches_any = true;
+    for (auto& pair : l2r) {
+        auto l = pair.left;
+        auto r = pair.right;
+        auto lmods = c->get_type_parameter_modifiers(l) & (Ast::ModifierFlagsIn | Ast::ModifierFlagsOut | Ast::ModifierFlagsConst);
+        auto rmods = c->get_type_parameter_modifiers(r) & (Ast::ModifierFlagsIn | Ast::ModifierFlagsOut | Ast::ModifierFlagsConst);
+        if (lmods != rmods) return false;
+        auto lcon = c->get_constraint_of_type_parameter(l);
+        auto rcon = c->get_constraint_of_type_parameter(r);
+        if (!bounds.compare_optional_type(c, lcon, rcon)) return false;
+        auto ldef = c->get_default_from_type_parameter(l);
+        auto rdef = c->get_default_from_type_parameter(r);
+        if ((ldef != nullptr) != (rdef != nullptr)) {
+            if (!self_dual) continue;
+            if (!ldef) ldef = lcon;
+            if (!rdef) rdef = rcon;
+        }
+        if (!bounds.compare_optional_type(c, ldef, rdef)) return false;
+    }
+    return true;
+}
+
+// --- signature match helpers ---
+
+struct PFlowWitness {
+    Slice<Checker::Type*> argument_types{};
+    Checker::Type* subject_type{};
+};
+
+static bool pflow_has_compatible_call_shape(Checker::Checker* c, Checker::Type* left, Checker::Type* right) {
+    if (!left || !right) return false;
+    bool left_callable = len(c->get_signatures_of_type(left, Checker::SignatureKindCall)) > 0;
+    bool right_callable = len(c->get_signatures_of_type(right, Checker::SignatureKindCall)) > 0;
+    return left_callable == right_callable;
+}
+static bool pflow_same_shallow_type_origin(Checker::Checker* c, Checker::Type* left, Checker::Type* right) {
+    if (left == right) return true;
+    if (!left || !right) return false;
+    if ((left->object_flags() & Checker::ObjectFlagsReference) ||
+        (right->object_flags() & Checker::ObjectFlagsReference)) {
+        if (!(left->object_flags() & Checker::ObjectFlagsReference) ||
+            !(right->object_flags() & Checker::ObjectFlagsReference))
+            return false;
+        auto lt = left->target();
+        auto rt = right->target();
+        return lt == rt || pflow_same_symbol_reference(c, lt ? lt->symbol() : nullptr, rt ? rt->symbol() : nullptr);
+    }
+    if (left->alias || right->alias) {
+        if (!left->alias || !right->alias) return false;
+        return pflow_same_symbol_reference(c, left->alias->symbol_, right->alias->symbol_);
+    }
+    if (left->symbol() || right->symbol())
+        return pflow_same_symbol_reference(c, left->symbol(), right->symbol());
+    return left->flags() == right->flags() && (left->flags() & Checker::TypeFlagsSingleton);
+}
+static bool pflow_type_accepts_argument(Checker::Checker* c, Checker::Type* argument, Checker::Type* parameter) {
+    if (!argument || !parameter) return false;
+    if (parameter->flags_ & Checker::TypeFlagsTypeParameter) {
+        auto constraint = c->get_constraint_of_type_parameter(parameter);
+        return !constraint || pflow_type_accepts_argument(c, argument, constraint);
+    }
+    return pflow_same_shallow_type_origin(c, argument, parameter) || c->is_type_assignable_to(argument, parameter);
+}
+static bool pflow_argument_types_match_parameters(Checker::Checker* c, Slice<Checker::Type*> args,
+                                                  Checker::Signature* sig) {
+    if (!sig) return false;
+    if (len(args) < sig->min_argument_count) return false;
+    auto params = sig->parameters;
+    if (!len(params)) return len(args) == 0;
+    if (len(args) > len(params) && !Checker::signature_has_rest_parameter(sig)) return false;
+    for (int i = 0; i < len(args); ++i) {
+        int pi = i;
+        if (pi >= len(params)) pi = len(params) - 1;
+        auto param_type = c->get_type_of_symbol(params[pi]);
+        if (!pflow_type_accepts_argument(c, args[i], param_type) &&
+            (len(sig->type_parameters()) == 0 || !pflow_has_compatible_call_shape(c, args[i], param_type)))
+            return false;
+    }
+    return true;
+}
+static bool pflow_candidate_accepts_subject(Checker::Checker* c, Checker::Signature* candidate, Checker::Type* subject_type) {
+    if (!candidate || !subject_type) return false;
+    auto candidate_return = c->get_return_type_of_signature(candidate);
+    for (auto returned : c->get_signatures_of_type(candidate_return, Checker::SignatureKindCall)) {
+        if (!returned || len(returned->parameters) != 1 || Checker::signature_has_rest_parameter(returned)) continue;
+        auto parameter_type = c->get_type_of_symbol(returned->parameters[0]);
+        if (pflow_type_accepts_argument(c, subject_type, parameter_type) ||
+            ((len(candidate->type_parameters()) > 0 || len(returned->type_parameters()) > 0) &&
+             pflow_has_compatible_call_shape(c, subject_type, parameter_type)))
+            return true;
+    }
+    return false;
+}
+
+static bool pflow_compare_signature_types(Checker::Checker* c, Checker::Signature* data_first, Checker::Signature* candidate,
+                                          int subject_index, bool self_dual) {
+    if (!data_first || !candidate) return false;
+    auto left_parameters = data_first->parameters;
+    if (subject_index < 0 || subject_index >= len(left_parameters)) return false;
+    if (self_dual && !pflow_is_likely_self_parameter(left_parameters[subject_index])) return false;
+    auto right_parameters = candidate->parameters;
+    if (len(right_parameters) != len(left_parameters) - 1) return false;
+    auto candidate_return = c->get_return_type_of_signature(candidate);
+    auto returned_signatures = c->get_signatures_of_type(candidate_return, Checker::SignatureKindCall);
+    if (len(returned_signatures) != 1 || returned_signatures[0]->target) return false;
+    auto returned = returned_signatures[0];
+    if (len(returned->parameters) != 1 || Checker::signature_has_rest_parameter(returned)) return false;
+    if (self_dual && !pflow_is_likely_self_parameter(returned->parameters[0])) return false;
+    PFlowShapeMatcher m;
+    m.c = c;
+    m.self_dual = self_dual;
+    m.register_binders(data_first->type_parameters(), true);
+    m.register_binders(candidate->type_parameters(), false);
+    m.register_binders(returned->type_parameters(), false);
+    if (self_dual) {
+        if (len(m.right_binders) != len(m.left_binders) + 1) return false;
+    } else if (len(m.left_binders) != len(m.right_binders)) {
+        return false;
+    }
+    int ri = 0;
+    for (int li = 0; li < len(left_parameters); ++li) {
+        if (li == subject_index) continue;
+        if (!m.compare_parameter(c, left_parameters[li],
+                                 li == len(left_parameters) - 1 && Checker::signature_has_rest_parameter(data_first),
+                                 right_parameters[ri],
+                                 ri == len(right_parameters) - 1 && Checker::signature_has_rest_parameter(candidate), 0))
+            return false;
+        ++ri;
+    }
+    if (!m.compare_subject_parameter(c, left_parameters[subject_index], returned->parameters[0])) return false;
+    auto left_return = c->get_return_type_of_signature(data_first);
+    auto right_return = c->get_return_type_of_signature(returned);
+    if (!m.compare_type(c, left_return, right_return, 0)) return false;
+    return m.validate_binders(c);
+}
+
+static bool pflow_contains_type(Slice<Checker::Type*> list, Checker::Type* t) {
+    for (auto x : list)
+        if (x == t) return true;
+    return false;
+}
+static bool pflow_substitutes_container_binder(Checker::Checker* c, Slice<Checker::Type*> df_binders,
+                                               Slice<Checker::Type*> binders, P<Checker::TypeMapper> mapper) {
+    bool container = false;
+    Slice<Checker::Type*> renamed{};
+    for (auto binder : binders) {
+        auto target = c->instantiate_type(binder, mapper);
+        auto constraint = c->get_constraint_of_type_parameter(binder);
+        if (constraint && pflow_contains_type(binders, constraint) &&
+            target == c->instantiate_type(constraint, mapper))
+            continue;
+        if (!pflow_contains_type(df_binders, target)) {
+            container = container || constraint != nullptr;
+            continue;
+        }
+        if (pflow_contains_type(renamed, target)) return false;
+        renamed.push(target);
+    }
+    return container;
+}
+static bool pflow_instantiates_to_data_first(Checker::Checker* c, Checker::Signature* data_first,
+                                             Checker::Signature* candidate, int subject_index) {
+    auto left_parameters = data_first->parameters;
+    auto right_parameters = candidate->parameters;
+    if (subject_index < 0 || subject_index >= len(left_parameters) ||
+        len(right_parameters) != len(left_parameters) - 1 || Checker::signature_has_rest_parameter(data_first) ||
+        Checker::signature_has_rest_parameter(candidate) || c->get_type_predicate_of_signature(data_first))
+        return false;
+    auto candidate_return = c->get_return_type_of_signature(candidate);
+    auto returned_signatures = c->get_signatures_of_type(candidate_return, Checker::SignatureKindCall);
+    if (len(returned_signatures) != 1 || returned_signatures[0]->target) return false;
+    auto returned = returned_signatures[0];
+    if (len(returned->parameters) != 1 || Checker::signature_has_rest_parameter(returned) ||
+        c->get_type_predicate_of_signature(returned))
+        return false;
+    if (!pflow_is_likely_self_parameter(left_parameters[subject_index]) ||
+        !pflow_is_likely_self_parameter(returned->parameters[0]))
+        return false;
+    Slice<Checker::Type*> binders{};
+    for (auto tp : candidate->type_parameters()) binders.push(tp);
+    for (auto tp : returned->type_parameters()) binders.push(tp);
+    auto self_type = c->get_type_of_symbol(returned->parameters[0]);
+    if (!pflow_contains_type(binders, self_type) || !c->get_constraint_of_type_parameter(self_type)) return false;
+    if (!candidate->declaration()) return false;
+    Slice<Ast::Symbol*> paired{};
+    for (int i = 0; i < len(right_parameters); ++i) {
+        if (i == subject_index) paired.push(returned->parameters[0]);
+        paired.push(right_parameters[i]);
+    }
+    if (subject_index == len(right_parameters)) paired.push(returned->parameters[0]);
+    if (len(paired) != len(left_parameters)) return false;
+    auto context = c->new_inference_context(binders, nullptr, Checker::InferenceFlagsNone, nullptr);
+    auto inferences = context->inferences;
+    for (int i = 0; i < len(left_parameters); ++i) {
+        if (pflow_symbol_is_optional(left_parameters[i]) != pflow_symbol_is_optional(paired[i])) return false;
+        auto source = c->get_type_of_symbol(left_parameters[i]);
+        auto target = c->get_type_of_symbol(paired[i]);
+        c->infer_types(inferences, source, target, Checker::InferencePriorityNone, false);
+    }
+    auto mapper = c->get_mapper_from_context(context);
+    if (!pflow_substitutes_container_binder(c, data_first->type_parameters(), binders, mapper)) return false;
+    PFlowShapeMatcher m;
+    m.c = c;
+    m.instantiated = true;
+    for (int i = 0; i < len(left_parameters); ++i) {
+        auto left_type = c->get_type_of_symbol(left_parameters[i]);
+        auto right_type = c->instantiate_type(c->get_type_of_symbol(paired[i]), mapper);
+        if (!m.compare_type(c, left_type, right_type, 0)) return false;
+    }
+    auto left_return = c->get_return_type_of_signature(data_first);
+    auto right_return = c->instantiate_type(c->get_return_type_of_signature(returned), mapper);
+    return m.compare_type(c, left_return, right_return, 0);
+}
+
+static bool pflow_matches_pipeable_signature(Checker::Checker* c, Checker::Signature* data_first,
+                                             Checker::Signature* candidate, int subject_index,
+                                             PFlowWitness* witness) {
+    if (!data_first || !candidate || subject_index < 0 || subject_index >= len(data_first->parameters)) return false;
+    if (!witness) return false;
+    if (!pflow_argument_types_match_parameters(c, witness->argument_types, candidate)) return false;
+    if (!pflow_candidate_accepts_subject(c, candidate, witness->subject_type)) return false;
+    auto df = pflow_raw_signature(data_first);
+    auto cand = pflow_raw_signature(candidate);
+    if (!df || !cand) return false;
+    if (pflow_compare_signature_types(c, df, cand, subject_index, false)) return true;
+    if (pflow_instantiates_to_data_first(c, df, cand, subject_index)) return true;
+    if (pflow_compare_signature_types(c, df, cand, subject_index, true)) return true;
+    return false;
+}
+
+static bool pflow_is_sibling_intersection_constituent(Ast::Node* left, Ast::Node* right) {
+    auto owner = [](Ast::Node* decl) -> Ast::Node* {
+        if (!decl || decl->kind != Ast::KindFunctionType) return nullptr;
+        auto parent = decl->parent;
+        while (parent && parent->kind == Ast::KindParenthesizedType) parent = parent->parent;
+        if (!parent || parent->kind != Ast::KindIntersectionType) return nullptr;
+        return parent;
+    };
+    auto lo = owner(left);
+    return lo && lo == owner(right);
+}
+
+struct PDataFirstResult {
+    Ast::Node* subject{};
+    Slice<Ast::Node*> args{};
+    int subject_index{};
+    Ast::Node* callee{};
+};
+static bool pflow_parse_data_first_or_last_call(Checker::Checker* c, Ast::Node* node, PDataFirstResult& out) {
+    if (!node || node->kind != Ast::KindCallExpression) return false;
+    auto call = node->as_call_expression();
+    Slice<Ast::Node*> arguments = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+    if (len(arguments) < 2) return false;
+    for (auto arg : arguments)
+        if (arg && arg->kind == Ast::KindSpreadElement) return false;
+    auto resolved = c->get_resolved_signature(node, nullptr, Checker::CheckModeNormal);
+    if (!resolved) return false;
+    if (len(arguments) < resolved->min_argument_count ||
+        (len(arguments) > len(resolved->parameters) && !Checker::signature_has_rest_parameter(resolved)))
+        return false;
+    auto resolved_raw_sig = pflow_raw_signature(resolved);
+    auto resolved_declaration = resolved_raw_sig ? resolved_raw_sig->declaration() : nullptr;
+    Ast::Symbol* resolved_symbol = nullptr;
+    if (resolved_declaration) resolved_symbol = c->get_symbol_of_declaration(resolved_declaration);
+    if (resolved_declaration && !resolved_symbol) return false;
+    auto callee_type = type_at_node(c, call->expression);
+    if (!callee_type) return false;
+    auto candidates = c->get_signatures_of_type(callee_type, Checker::SignatureKindCall);
+    Slice<int> subject_indexes{};
+    subject_indexes.push(0);
+    if (len(arguments) == 2) {
+        int last = len(arguments) - 1;
+        bool prefer_first = false;
+        if (len(resolved->parameters) > 0) prefer_first = pflow_is_likely_self_parameter(resolved->parameters[0]);
+        subject_indexes = Slice<int>{};
+        if (prefer_first) {
+            subject_indexes.push(0);
+            subject_indexes.push(last);
+        } else {
+            subject_indexes.push(last);
+            subject_indexes.push(0);
+        }
+    }
+    auto same_dual = [&](Checker::Signature* candidate) -> bool {
+        if (!resolved_symbol) return true;
+        auto cr = pflow_raw_signature(candidate);
+        auto cd = cr ? cr->declaration() : nullptr;
+        if (!cd) return false;
+        auto cs = c->get_symbol_of_declaration(cd);
+        if (cs && c->get_symbol_if_same_reference(resolved_symbol, cs)) return true;
+        return pflow_is_sibling_intersection_constituent(resolved_declaration, cd);
+    };
+    struct PMatchOutcome {
+        bool found{};
+        bool decided{};
+        PDataFirstResult res{};
+    };
+    auto match_with = [&](Checker::Signature* data_first) -> PMatchOutcome {
+        PMatchOutcome outcome{};
+        for (int si : subject_indexes) {
+            Slice<Ast::Node*> args{};
+            for (int k = 0; k < len(arguments); ++k)
+                if (k != si) args.push(arguments[k]);
+            PFlowWitness witness{};
+            witness.subject_type = type_at_node(c, arguments[si]);
+            for (auto a : args) witness.argument_types.push(type_at_node(c, a));
+            if (!witness.subject_type) break;
+            for (auto cand : candidates) {
+                if (!same_dual(cand)) continue;
+                if (!pflow_matches_pipeable_signature(c, data_first, cand, si, &witness)) continue;
+                if (outcome.found && outcome.res.subject_index != si) {
+                    auto prev_param = len(data_first->parameters) > outcome.res.subject_index
+                                          ? data_first->parameters[outcome.res.subject_index]
+                                          : nullptr;
+                    if (prev_param && pflow_is_likely_self_parameter(prev_param)) {
+                        outcome.decided = true;
+                        return outcome;
+                    }
+                    return PMatchOutcome{false, true, {}};
+                }
+                outcome.found = true;
+                outcome.res = PDataFirstResult{arguments[si], args, si, call->expression};
+                break;
+            }
+        }
+        return outcome;
+    };
+    auto m = match_with(resolved);
+    if (m.found || m.decided) {
+        if (m.found) out = m.res;
+        return m.found;
+    }
+    if (!len(resolved->parameters) || !pflow_is_likely_self_parameter(resolved->parameters[0])) return false;
+    for (auto alternative : candidates) {
+        if (pflow_raw_signature(alternative) == resolved_raw_sig || !same_dual(alternative) ||
+            len(alternative->parameters) != len(resolved->parameters) ||
+            Checker::signature_has_rest_parameter(alternative) != Checker::signature_has_rest_parameter(resolved) ||
+            !pflow_is_likely_self_parameter(alternative->parameters[0]))
+            continue;
+        auto m2 = match_with(alternative);
+        if (m2.found || m2.decided) {
+            if (m2.found) out = m2.res;
+            return m2.found;
+        }
+    }
+    return false;
+}
+
+struct PCallWithOptionalsResult {
+    Ast::Node* subject{};
+    Slice<Ast::Node*> args{};
+};
+static bool pflow_parse_call_with_optionals(Checker::Checker* c, Ast::Node* node, PCallWithOptionalsResult& out) {
+    if (!node || node->kind != Ast::KindCallExpression) return false;
+    auto call = node->as_call_expression();
+    Slice<Ast::Node*> arguments = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+    if (len(arguments) < 2) return false;
+    for (auto arg : arguments)
+        if (arg && arg->kind == Ast::KindSpreadElement) return false;
+    auto callee_type = type_at_node(c, call->expression);
+    if (!callee_type) return false;
+    if (len(c->get_signatures_of_type(callee_type, Checker::SignatureKindCall)) != 1) return false;
+    auto signature = c->get_resolved_signature(node, nullptr, Checker::CheckModeNormal);
+    if (!signature || signature->min_argument_count != 1 || Checker::signature_has_rest_parameter(signature) ||
+        len(arguments) > len(signature->parameters))
+        return false;
+    out.subject = arguments[0];
+    out.args = Slice<Ast::Node*>{};
+    for (int i = 1; i < len(arguments); ++i) out.args.push(arguments[i]);
+    return true;
+}
+
+struct PSingleArgResult {
+    Ast::Node* node{};
+    Ast::Node* callee{};
+    Slice<Ast::Node*> args{};
+    bool has_args{};
+    Ast::Node* type_args_src{};
+    Ast::Node* subject{};
+};
+static bool pflow_parse_single_arg_call(Checker::Checker* c, Ast::Node* node, PSingleArgResult& out) {
+    if (!node || node->kind != Ast::KindCallExpression) return false;
+    auto call = node->as_call_expression();
+    Slice<Ast::Node*> arguments = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+    if (len(arguments) != 1) return false;
+    if (!arguments[0] || arguments[0]->kind == Ast::KindSpreadElement) return false;
+    out = PSingleArgResult{node, call->expression, Slice<Ast::Node*>{}, false, node, arguments[0]};
+    auto factory = skip_parens(call->expression);
+    if (!factory || factory->kind != Ast::KindCallExpression) return true;
+    auto factory_call = factory->as_call_expression();
+    auto factory_arguments = factory_call->arguments ? Slice<Ast::Node*>(factory_call->arguments->nodes)
+                                                     : Slice<Ast::Node*>{};
+    if (!len(factory_arguments)) return true;
+    auto pipeable = c->get_resolved_signature(factory, nullptr, Checker::CheckModeNormal);
+    auto pipeable_raw = pipeable ? pflow_raw_signature(pipeable) : nullptr;
+    auto pipeable_declaration = pipeable_raw ? pipeable_raw->declaration() : nullptr;
+    auto pipeable_symbol = pipeable_declaration ? c->get_symbol_of_declaration(pipeable_declaration) : nullptr;
+    if (!pipeable_symbol) return true;
+    auto callee_type = type_at_node(c, factory_call->expression);
+    auto subject_type = type_at_node(c, out.subject);
+    if (!callee_type || !subject_type) return true;
+    PFlowWitness witness{};
+    witness.subject_type = subject_type;
+    for (auto argument : factory_arguments) witness.argument_types.push(type_at_node(c, argument));
+    for (auto data_first : c->get_signatures_of_type(callee_type, Checker::SignatureKindCall)) {
+        if (data_first == pipeable) continue;
+        auto dfr = pflow_raw_signature(data_first);
+        auto declaration = dfr ? dfr->declaration() : nullptr;
+        auto symbol = declaration ? c->get_symbol_of_declaration(declaration) : nullptr;
+        if (!symbol || !c->get_symbol_if_same_reference(pipeable_symbol, symbol)) continue;
+        int np = len(data_first->parameters);
+        int indices[2] = {0, np - 1};
+        for (int k = 0; k < 2; ++k) {
+            if (k == 1 && indices[1] == indices[0]) continue;
+            if (pflow_matches_pipeable_signature(c, data_first, pipeable, indices[k], &witness)) {
+                out.callee = factory_call->expression;
+                out.args = Slice<Ast::Node*>{};
+                for (auto a : factory_arguments) out.args.push(a);
+                out.has_args = true;
+                out.type_args_src = factory;
+                return true;
+            }
+        }
+    }
+    return true;
+}
+
+// --- pipe calls, transformations, flow builder ---
+
+struct PPipeCallResult {
+    Ast::Node* node{};
+    Ast::Node* subject{};
+    Slice<Ast::Node*> args{};
+    PFlowKind kind{};
+};
+static bool pflow_parse_pipe_call(Checker::Checker* c, Ast::Node* node, PPipeCallResult& out) {
+    if (!node || node->kind != Ast::KindCallExpression) return false;
+    auto call = node->as_call_expression();
+    Slice<Ast::Node*> arguments = call->arguments ? Slice<Ast::Node*>(call->arguments->nodes) : Slice<Ast::Node*>{};
+    auto expression = call->expression;
+    if (!expression) return false;
+    if (expression->kind == Ast::KindPropertyAccessExpression) {
+        auto pa = expression->as_property_access_expression();
+        if (!pa->name() || pa->name()->text() != sstr("pipe")) return false;
+        if (is_effect_package_export(c, expression, "pipe")) {
+            if (!len(arguments)) return false;
+            out = PPipeCallResult{node, arguments[0], arguments.from(1), PF_Pipe};
+            return true;
+        }
+        Slice<Ast::Node*> args{};
+        for (auto a : arguments) args.push(a);
+        out = PPipeCallResult{node, pa->expression, args, PF_Pipeable};
+        return true;
+    }
+    if (expression->kind == Ast::KindIdentifier) {
+        if (!len(arguments)) return false;
+        if (!is_effect_package_export(c, expression, "pipe")) return false;
+        out = PPipeCallResult{node, arguments[0], arguments.from(1), PF_Pipe};
+        return true;
+    }
+    return false;
+}
+static Slice<PFlowStep> pflow_build_pipe_transformations(Checker::Checker* c, PPipeCallResult& result) {
+    Slice<PFlowStep> steps{};
+    for (int i = 0; i < len(result.args); ++i) {
+        auto arg = result.args[i];
+        PFlowStep t{};
+        t.kind = result.kind;
+        t.pipe_call = result.node;
+        t.pipe_index = i;
+        if (arg && arg->kind == Ast::KindCallExpression) {
+            auto call = arg->as_call_expression();
+            t.callee = call->expression;
+            t.call = arg;
+            if (call->arguments && len(call->arguments->nodes)) {
+                t.args = call->arguments->nodes;
+                t.has_args = true;
+            }
+        } else {
+            t.callee = arg;
+        }
+        steps.push(t);
+    }
+    return steps;
+}
+static Ast::Node* pflow_transformation_call(PFlowStep& t) {
+    if (!t.callee) return nullptr;
+    auto parent = t.callee->parent;
+    if (!parent || parent->kind != Ast::KindCallExpression) return nullptr;
+    auto call = parent->as_call_expression();
+    if (call->expression != t.callee) return nullptr;
+    return parent;
+}
+static Ast::Node* pflow_applied_call_expression(Ast::Node* call) {
+    while (call) {
+        Ast::Node* callee = call;
+        while (callee->parent && callee->parent->kind == Ast::KindParenthesizedExpression) callee = callee->parent;
+        auto parent = callee->parent;
+        if (!parent || parent->kind != Ast::KindCallExpression) break;
+        if (parent->as_call_expression()->expression != callee) break;
+        call = parent;
+    }
+    return call;
+}
+static Ast::Node* pflow_transformation_input_node(PFlow& flow, int index) {
+    if (index < 0 || index >= len(flow.steps)) return nullptr;
+    auto& t = flow.steps[index];
+    auto call = pflow_transformation_call(t);
+    if (t.kind == PF_Call) call = pflow_applied_call_expression(call);
+    if (call && call->kind == Ast::KindCallExpression) {
+        auto ce = call->as_call_expression();
+        Slice<Ast::Node*> arguments = ce->arguments ? Slice<Ast::Node*>(ce->arguments->nodes) : Slice<Ast::Node*>{};
+        if (t.kind == PF_Call) {
+            if (len(arguments) == 1) return arguments[0];
+        } else if (t.kind == PF_DataFirst || t.kind == PF_CallWithOptionals) {
+            if (len(arguments) >= 1) return arguments[0];
+        } else if (t.kind == PF_DataLast) {
+            if (len(arguments) >= 1) return arguments[len(arguments) - 1];
+        }
+    }
+    if (index == 0) return flow.subject;
+    return nullptr;
+}
+static Checker::Type* pflow_step_out_type(Checker::Checker* c, PFlowStep& st) {
+    if (st.out_resolved) return st.out_type;
+    st.out_resolved = true;
+    if (st.kind == PF_Pipe || st.kind == PF_Pipeable) {
+        auto sig = c->get_resolved_signature(st.pipe_call, nullptr, Checker::CheckModeNormal);
+        auto targs = pflow_type_arguments_for_resolved_signature(c, sig);
+        st.out_type = (st.pipe_index + 1 < len(targs)) ? targs[st.pipe_index + 1] : nullptr;
+    } else {
+        auto sig = c->get_resolved_signature(st.call, nullptr, Checker::CheckModeNormal);
+        st.out_type = sig ? c->get_return_type_of_signature(sig) : nullptr;
+    }
+    return st.out_type;
+}
+static Slice<PFlowStep> pflow_prepend_steps(Slice<PFlowStep> front, Slice<PFlowStep> rest) {
+    Slice<PFlowStep> out{};
+    for (auto& s : front) out.push(s);
+    for (auto& s : rest) out.push(s);
+    return out;
+}
+struct PFlowDraft {
+    Ast::Node* node{};
+    Slice<PFlowStep> steps{};
+};
+struct PFlowWork {
+    Ast::Node* node{};
+    PFlowDraft* parent{};
+};
+static void pflow_enqueue_children(Slice<PFlowWork>& queue, Ast::Node* node) {
+    if (!node) return;
+    node->for_each_child([&](Ast::Node* child) -> bool {
+        queue.push(PFlowWork{child, nullptr});
+        return false;
+    });
+}
+static Slice<PFlow> pflow_build_flows(Checker::Checker* c, Ast::SourceFile* sf) {
+    Slice<PFlow> result{};
+    Slice<PFlowDraft*> owned{};
+    Slice<PFlowWork> queue{};
+    pflow_enqueue_children(queue, sf->as_node());
+    auto new_draft = [&](Ast::Node* node, Slice<PFlowStep> steps) -> PFlowDraft* {
+        auto* d = new PFlowDraft{node, steps};
+        owned.push(d);
+        return d;
+    };
+    while (len(queue)) {
+        PFlowWork item = queue[len(queue) - 1];
+        queue.pop();
+        Ast::Node* node = item.node;
+        PFlowDraft* parent_flow = item.parent;
+        if (!node) continue;
+        auto unwrapped = skip_parens(node);
+        if (unwrapped != node) {
+            queue.push(PFlowWork{unwrapped, parent_flow});
+            continue;
+        }
+        if (node->kind == Ast::KindCallExpression) {
+            PPipeCallResult pipe{};
+            if (pflow_parse_pipe_call(c, node, pipe)) {
+                auto transformations = pflow_build_pipe_transformations(c, pipe);
+                if (parent_flow) {
+                    parent_flow->steps = pflow_prepend_steps(transformations, parent_flow->steps);
+                    queue.push(PFlowWork{pipe.subject, parent_flow});
+                } else {
+                    auto* d = new_draft(node, transformations);
+                    queue.push(PFlowWork{pipe.subject, d});
+                }
+                for (auto arg : pipe.args) pflow_enqueue_children(queue, arg);
+                continue;
+            }
+            PDataFirstResult df{};
+            if (pflow_parse_data_first_or_last_call(c, node, df)) {
+                PFlowStep t{};
+                t.kind = df.subject_index != 0 ? PF_DataLast : PF_DataFirst;
+                t.callee = df.callee;
+                t.call = node;
+                t.args = df.args;
+                t.has_args = true;
+                Slice<PFlowStep> one{};
+                one.push(t);
+                if (parent_flow) {
+                    parent_flow->steps = pflow_prepend_steps(one, parent_flow->steps);
+                    queue.push(PFlowWork{df.subject, parent_flow});
+                } else {
+                    auto* d = new_draft(node, one);
+                    queue.push(PFlowWork{df.subject, d});
+                }
+                pflow_enqueue_children(queue, df.callee);
+                for (auto arg : df.args) queue.push(PFlowWork{arg, nullptr});
+                continue;
+            }
+            PCallWithOptionalsResult cwo{};
+            if (pflow_parse_call_with_optionals(c, node, cwo)) {
+                PFlowStep t{};
+                t.kind = PF_CallWithOptionals;
+                t.callee = node->as_call_expression()->expression;
+                t.call = node;
+                t.args = cwo.args;
+                t.has_args = true;
+                Slice<PFlowStep> one{};
+                one.push(t);
+                if (parent_flow) {
+                    parent_flow->steps = pflow_prepend_steps(one, parent_flow->steps);
+                    queue.push(PFlowWork{cwo.subject, parent_flow});
+                } else {
+                    auto* d = new_draft(node, one);
+                    queue.push(PFlowWork{cwo.subject, d});
+                }
+                pflow_enqueue_children(queue, t.callee);
+                for (auto arg : cwo.args) queue.push(PFlowWork{arg, nullptr});
+                continue;
+            }
+            PSingleArgResult sr{};
+            if (pflow_parse_single_arg_call(c, node, sr)) {
+                PFlowStep t{};
+                t.kind = PF_Call;
+                t.callee = sr.callee;
+                t.call = node;
+                t.args = sr.args;
+                t.has_args = sr.has_args;
+                Slice<PFlowStep> one{};
+                one.push(t);
+                if (parent_flow) {
+                    parent_flow->steps = pflow_prepend_steps(one, parent_flow->steps);
+                    queue.push(PFlowWork{sr.subject, parent_flow});
+                } else {
+                    auto* d = new_draft(node, one);
+                    queue.push(PFlowWork{sr.subject, d});
+                }
+                if (sr.has_args) {
+                    queue.push(PFlowWork{sr.callee, nullptr});
+                    for (auto arg : sr.args) queue.push(PFlowWork{arg, nullptr});
+                } else {
+                    pflow_enqueue_children(queue, sr.callee);
+                }
+                continue;
+            }
+        }
+        if (parent_flow) result.push(PFlow{parent_flow->node, node, parent_flow->steps});
+        pflow_enqueue_children(queue, node);
+    }
+    Slices::sort_func(result, [](const PFlow& a, const PFlow& b) { return a.node->pos() < b.node->pos(); });
+    for (auto d : owned) delete d.get();
+    return result;
+}
+
+// --- rule analysis helpers ---
+
+static bool pflow_global_interface_has_pipe(Checker::Checker* c, const char* name) {
+    auto symbol = c->get_global_symbol(sstr(name), Ast::SymbolFlagsType, nullptr);
+    if (!symbol) return false;
+    auto declared = c->get_declared_type_of_symbol(symbol);
+    return declared && c->get_property_of_type(declared, sstr("pipe")) != nullptr;
+}
+static bool pflow_literal_cannot_be_pipeable(Checker::Checker* c, Ast::Node* node) {
+    node = skip_parens(node);
+    if (!node) return false;
+    if (node->kind == Ast::KindObjectLiteralExpression) {
+        auto obj = node->as_object_literal_expression();
+        if (obj->properties) {
+            for (auto member : obj->properties->nodes) {
+                if (!member) continue;
+                if (member->kind == Ast::KindSpreadAssignment) return false;
+                auto name = member->name();
+                if (!name) return false;
+                if (name->kind == Ast::KindComputedPropertyName ||
+                    Ast::get_text_of_property_name(name) == sstr("pipe"))
+                    return false;
+            }
+        }
+        return !pflow_global_interface_has_pipe(c, "Object");
+    }
+    if (node->kind == Ast::KindArrayLiteralExpression) {
+        return !pflow_global_interface_has_pipe(c, "Object") && !pflow_global_interface_has_pipe(c, "Array") &&
+               !pflow_global_interface_has_pipe(c, "ReadonlyArray");
+    }
+    return false;
+}
+static bool pflow_pipe_accepts_functions(Checker::Checker* c, Checker::Type* t, int count) {
+    if (!t) return false;
+    auto pt = c->get_type_of_property_of_type(t, sstr("pipe"));
+    if (!pt) return false;
+    for (auto sig : c->get_signatures_of_type(pt, Checker::SignatureKindCall)) {
+        if (!sig) continue;
+        if (!Checker::signature_has_rest_parameter(sig) && len(sig->parameters) < count) continue;
+        bool ok = true;
+        for (int i = 0; i < count; ++i) {
+            auto param = c->get_type_at_position(sig, i);
+            if (param && (param->flags_ & Checker::TypeFlagsInstantiable)) param = c->get_base_constraint_of_type(param);
+            if (!param || !len(c->get_signatures_of_type(param, Checker::SignatureKindCall))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
 static bool is_safely_pipeable_callee(Checker::Checker* c, Ast::Node* callee) {
     if (!callee) return false;
+    if (pflow_ref_react_hook_name(pflow_reference_node_name(callee)) && pflow_references_react(c)) return false;
     if (callee->kind == Ast::KindCallExpression || callee->kind == Ast::KindArrowFunction ||
         callee->kind == Ast::KindFunctionExpression)
         return true;
@@ -9350,8 +10713,7 @@ static bool is_safely_pipeable_callee(Checker::Checker* c, Ast::Node* callee) {
     if (callee->kind == Ast::KindIdentifier) {
         auto sym = c->get_symbol_at_location(callee);
         if (!sym) return false;
-        if (sym->flags() & (Ast::SymbolFlagsModule | Ast::SymbolFlagsNamespace | Ast::SymbolFlagsValueModule))
-            return true;
+        if (sym->flags() & (Ast::SymbolFlagsModule | Ast::SymbolFlagsNamespace | Ast::SymbolFlagsValueModule)) return true;
         for (auto d : sym->declarations()) {
             if (!d) continue;
             switch (d->kind) {
@@ -9373,8 +10735,7 @@ static bool is_safely_pipeable_callee(Checker::Checker* c, Ast::Node* callee) {
         if (!sym) return false;
         sym = alias_target_of(c, sym);
         if (!sym) return false;
-        if (sym->flags() & (Ast::SymbolFlagsModule | Ast::SymbolFlagsNamespace | Ast::SymbolFlagsValueModule))
-            return true;
+        if (sym->flags() & (Ast::SymbolFlagsModule | Ast::SymbolFlagsNamespace | Ast::SymbolFlagsValueModule)) return true;
         for (auto d : sym->declarations()) {
             if (!d) continue;
             if (d->kind == Ast::KindNamespaceImport || d->kind == Ast::KindSourceFile ||
@@ -9386,107 +10747,161 @@ static bool is_safely_pipeable_callee(Checker::Checker* c, Ast::Node* callee) {
     }
     return false;
 }
-static bool call_is_nested_step(Ast::Node* call_node) {
-    if (!call_node || call_node->kind != Ast::KindCallExpression) return false;
-    auto call = call_node->as_call_expression();
-    if (!call->expression) return false;
-    if (call->expression->kind == Ast::KindCallExpression) return false;
-    if (call->expression->kind == Ast::KindPropertyAccessExpression) {
-        auto pa = call->expression->as_property_access_expression();
-        if (pa->name() && pa->name()->text() == "pipe") return false;
-    }
-    return true;
+static bool pflow_is_overloaded_point_free_call(Checker::Checker* c, PFlowStep& t) {
+    if (t.kind != PF_Call || len(t.args) != 0) return false;
+    auto callee_type = t.callee ? type_at_node(c, t.callee) : nullptr;
+    if (!callee_type) return false;
+    return len(c->get_signatures_of_type(callee_type, Checker::SignatureKindCall)) > 1;
 }
-static bool pipe_accepts_functions(Checker::Checker* c, Checker::Type* t, int count) {
-    if (!t) return false;
-    auto pt = c->get_type_of_property_of_type(t, "pipe");
-    if (!pt) return false;
-    auto sigs = c->get_signatures_of_type(pt, Checker::SignatureKindCall);
-    for (auto sig : sigs) {
-        if (!sig) continue;
-        if (!Checker::signature_has_rest_parameter(sig) && len(sig->parameters) < count) continue;
-        bool ok = true;
-        for (int i = 0; i < count; ++i) {
-            auto param = c->get_type_at_position(sig, i);
-            if (param && (param->flags() & Checker::TypeFlagsInstantiable))
-                param = c->get_base_constraint_of_type(param);
-            if (!param || !len(c->get_signatures_of_type(param, Checker::SignatureKindCall))) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
+static bool pflow_dual_call_changes_when_piped(Checker::Checker* c, PFlow& flow, int index) {
+    auto& t = flow.steps[index];
+    if (t.kind != PF_DataFirst && t.kind != PF_DataLast) return false;
+    auto input = pflow_transformation_input_node(flow, index);
+    Ast::Node* call = nullptr;
+    if (input) {
+        call = input->parent;
+        while (call && call->kind == Ast::KindParenthesizedExpression) call = call->parent;
+        if (call && call->kind != Ast::KindCallExpression) call = nullptr;
+    }
+    if (!call) return true;
+    auto ce = call->as_call_expression();
+    if (ce->type_arguments && len(ce->type_arguments->nodes) > 0) return true;
+    if (t.kind == PF_DataLast) {
+        for (auto arg : t.args)
+            if (!pflow_is_side_effect_free(arg)) return true;
     }
     return false;
 }
+static bool pflow_data_first_arguments_change_when_piped(Checker::Checker* c, PFlowStep& t) {
+    if (t.kind != PF_DataFirst) return false;
+    for (auto arg : t.args)
+        if (!pflow_has_fixed_value(c, arg)) return true;
+    return false;
+}
+static bool pflow_is_non_empty_array_type(Checker::Type* t) {
+    if (!t || !Checker::is_tuple_type(t) || !tuple_has_variable_element(t)) return false;
+    auto target = t->target();
+    auto tuple = target ? target->as_tuple_type() : nullptr;
+    if (!tuple || len(tuple->element_infos) == 0) return false;
+    return (tuple->element_infos[0].flags & Checker::ElementFlagsRequired) != 0;
+}
+static bool pflow_loses_non_empty_array_literal(Checker::Checker* c, PFlowStep& t) {
+    if (t.kind != PF_DataFirst) return false;
+    auto out = pflow_step_out_type(c, t);
+    if (!pflow_is_non_empty_array_type(out)) return false;
+    for (auto arg : t.args) {
+        auto literal = arg;
+        LazyFn lazy{};
+        if (parse_lazy_fn(arg, LZ_MULTI, lazy)) literal = lazy.expr;
+        literal = skip_parens(literal);
+        if (!literal || literal->kind != Ast::KindArrayLiteralExpression) continue;
+        auto lt = type_at_node(c, literal);
+        if (lt && Checker::is_tuple_type(lt)) return true;
+    }
+    return false;
+}
+static bool pflow_loses_array_element_inference(Checker::Checker* c, PFlowStep& t) {
+    if (t.kind != PF_DataFirst) return false;
+    auto out = pflow_step_out_type(c, t);
+    if (!out || !(out->flags_ & Checker::TypeFlagsUnion)) return false;
+    for (auto member : out->types()) {
+        auto elem = c->get_element_type_of_array_type(member);
+        if (elem && (elem->flags_ & Checker::TypeFlagsNever)) return true;
+    }
+    return false;
+}
+
+struct PFlowSafeRun {
+    int length{};
+    int call_count{};
+};
+static Slice<PFlowSafeRun> pflow_safely_pipeable_runs(Checker::Checker* c, PFlow& flow) {
+    int n = len(flow.steps);
+    Slice<PFlowSafeRun> runs = make_slice<PFlowSafeRun>(n + 1);
+    for (int i = n - 1; i >= 0; --i) {
+        auto& t = flow.steps[i];
+        bool skip = t.kind == PF_CallWithOptionals || !is_safely_pipeable_callee(c, t.callee) ||
+                    pflow_is_overloaded_point_free_call(c, t) || pflow_dual_call_changes_when_piped(c, flow, i) ||
+                    pflow_loses_non_empty_array_literal(c, t) ||
+                    (runs[i + 1].length > 0 && pflow_loses_array_element_inference(c, t));
+        if (skip) continue;
+        PFlowSafeRun next = runs[i + 1];
+        if (next.length > 0 && pflow_data_first_arguments_change_when_piped(c, flow.steps[i + 1])) next = {};
+        runs[i].length = next.length + 1;
+        runs[i].call_count = next.call_count + (pflow_is_nested_call_kind(t.kind) ? 1 : 0);
+    }
+    return runs;
+}
+static int pflow_reportable_transformation_count(Checker::Checker* c, PFlow& flow, Ast::Node*& node_out) {
+    int count = len(flow.steps);
+    Ast::Node* node = flow.node;
+    node_out = nullptr;
+    while (count > 0) {
+        auto out = pflow_step_out_type(c, flow.steps[count - 1]);
+        if (!out || len(c->get_signatures_of_type(out, Checker::SignatureKindCall)) == 0) {
+            node_out = node;
+            return count;
+        }
+        --count;
+        while (count >= 0 && flow.steps[count].kind != PF_CallWithOptionals) --count;
+        if (count < 0) return 0;
+        auto input = pflow_transformation_input_node(flow, count);
+        if (!input) return 0;
+        node = input;
+    }
+    return 0;
+}
+static bool pflow_pipe_accepts_steps_at_index(Checker::Checker* c, PFlow& flow, int index, int step_count) {
+    if (index == 0) {
+        if (pflow_literal_cannot_be_pipeable(c, flow.subject)) return false;
+        auto subject_type = type_at_node(c, flow.subject);
+        if (!subject_type) return false;
+        return pflow_pipe_accepts_functions(c, subject_type, step_count);
+    }
+    auto out = pflow_step_out_type(c, flow.steps[index - 1]);
+    if (!out) return false;
+    return pflow_pipe_accepts_functions(c, out, step_count);
+}
+static bool pflow_transformation_narrows_input(Checker::Checker* c, PFlow& flow, int index) {
+    auto input = pflow_transformation_input_node(flow, index);
+    if (!input || !is_narrowable_reference(input)) return false;
+    auto call = input->parent;
+    while (call && call->kind == Ast::KindParenthesizedExpression) call = call->parent;
+    if (!call || call->kind != Ast::KindCallExpression) return false;
+    auto signature = c->get_resolved_signature(call, nullptr, Checker::CheckModeNormal);
+    return signature && c->get_type_predicate_of_signature(signature) != nullptr;
+}
+
 static void rule_missedPipeableOpportunity(RuleContext& ctx) {
     int min_arg_count = 2;
-    for (auto node : collect_nodes(ctx.sf)) {
-        if (node->kind != Ast::KindCallExpression) continue;
-        // Only consider the root expression of a call chain, not calls nested inside another expression.
-        auto pnode = node->parent;
-        if (pnode) {
-            bool root_ok = false;
-            switch (pnode->kind) {
-                case Ast::KindVariableDeclaration:
-                case Ast::KindPropertyDeclaration:
-                case Ast::KindReturnStatement:
-                case Ast::KindExpressionStatement:
-                case Ast::KindPropertyAssignment:
-                case Ast::KindArrowFunction:
-                case Ast::KindFunctionExpression:
-                    root_ok = true;
-                    break;
-                case Ast::KindBinaryExpression:
-                    root_ok = pnode->as_binary_expression()->right == node;
-                    break;
-                case Ast::KindParenthesizedExpression:
-                    root_ok = true;
-                    break;
-                default: break;
+    if (ctx.opts && ctx.opts->pipeable_min_arg_count > 0) min_arg_count = ctx.opts->pipeable_min_arg_count;
+    auto flows = pflow_build_flows(ctx.c, ctx.sf);
+    for (auto& flow : flows) {
+        if (len(flow.steps) < min_arg_count) continue;
+        Ast::Node* reported_node = nullptr;
+        int reported_count = pflow_reportable_transformation_count(ctx.c, flow, reported_node);
+        if (!reported_node) continue;
+        auto runs = pflow_safely_pipeable_runs(ctx.c, flow);
+        for (int first = 0; first <= reported_count; ++first) {
+            auto run = runs[first];
+            if (run.call_count < min_arg_count) continue;
+            if (!pflow_pipe_accepts_steps_at_index(ctx.c, flow, first, run.length)) continue;
+            if (pflow_transformation_narrows_input(ctx.c, flow, first)) continue;
+            auto input = pflow_transformation_input_node(flow, first);
+            Str subject_text{};
+            if (input) {
+                int start = error_start(ctx.sf, input);
+                int end = input->end();
+                subject_text = Strings::trim_space(ctx.sf->text().sub(start, end));
             }
-            if (!root_ok) continue;
-        }
-        auto call = node->as_call_expression();
-        if (!call->arguments || len(call->arguments->nodes) != 1) continue;
-        if (!call_is_nested_step(node)) continue;
-        // Walk unary call chain downwards.
-        Slice<Ast::Node*> chain{};
-        Ast::Node* cur = node;
-        Ast::Node* subject = nullptr;
-        while (cur && cur->kind == Ast::KindCallExpression) {
-            auto cc = cur->as_call_expression();
-            if (!cc->arguments || len(cc->arguments->nodes) != 1) break;
-            if (!call_is_nested_step(cur)) break;
-            if (!is_safely_pipeable_callee(ctx.c, cc->expression)) break;
-            chain.push(cur);
-            auto arg = cc->arguments->nodes[0];
-            if (arg && arg->kind == Ast::KindCallExpression && call_is_nested_step(arg)) {
-                cur = arg;
-                continue;
-            }
-            subject = arg;
+            Strings::Builder b;
+            b.write_string(sstr("This nested call structure has a pipeable form. `"));
+            b.write_string(subject_text);
+            b.write_string(sstr(".pipe(...)` represents the same call sequence in pipe style and may be easier to read. "
+                                "effect(missedPipeableOpportunity)"));
+            add_hit(ctx, reported_node, copy_str(b.view()), 377050);
             break;
         }
-        if (len(chain) < min_arg_count || !subject) continue;
-        auto out_type = type_at_node(ctx.c, node);
-        if (out_type && len(ctx.c->get_signatures_of_type(out_type, Checker::SignatureKindCall))) continue;
-        auto st = type_at_node(ctx.c, subject);
-        if (!st || !pipe_accepts_functions(ctx.c, st, len(chain))) continue;
-        // If the innermost step calls a type predicate on a narrowable reference, skip:
-        // piping would lose control-flow narrowing.
-        auto inner_call_node = chain[len(chain) - 1];
-        if (inner_call_node && is_narrowable_reference(subject)) {
-            auto sig = ctx.c->get_resolved_signature(inner_call_node, nullptr, Checker::CheckModeNormal);
-            if (sig && ctx.c->get_type_predicate_of_signature(sig)) continue;
-        }
-        Str subject_text = ctx.sf->text().sub(error_start(ctx.sf, subject), error_end(ctx.sf, subject));
-        Strings::Builder b;
-        b.write_string(sstr("This nested call structure has a pipeable form. `"));
-        b.write_string(subject_text);
-        b.write_string(sstr(".pipe(...)` represents the same call sequence in pipe style and may be easier to read. "
-                            "effect(missedPipeableOpportunity)"));
-        add_hit(ctx, node, copy_str(b.view()), 377050);
     }
 }
 

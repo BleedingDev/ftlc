@@ -20,7 +20,7 @@ struct JSONValue {
 struct Fields {
     JSONValue name{}, version{}, type{}, ts_config{}, main{}, types{}, typings{}, types_versions{}, imports{},
         exports{};
-    JSONValue dependencies{}, peer_dependencies{}, optional_dependencies{};
+    JSONValue dependencies{}, peer_dependencies{}, optional_dependencies{}, dev_dependencies{};
     Collections::Set<Str>* get_runtime_dependency_names();
 };
 

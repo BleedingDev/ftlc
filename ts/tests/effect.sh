@@ -182,6 +182,75 @@ compare_refs
 test "$ftl_status" != 0
 grep -q 'suggestion TS377001:' got
 grep -q 'error TS2322:' got
+# Piping-flow analysis and deterministic keys (native ported rules).
+cat > rule.json <<'JSON'
+{"compilerOptions":{"module":"preserve","strict":true,"skipLibCheck":true,"types":[],
+"plugins":[{"name":"@effect/language-service","diagnostics":true,
+"diagnosticSeverity":{"deterministicKeys":"warning","missedPipeableOpportunity":"warning"}}]},
+"files":["rules.ts"]}
+JSON
+cat > rules.ts <<'TS'
+// @effect-diagnostics deterministicKeys:warning
+// @effect-diagnostics missedPipeableOpportunity:warning
+import { Context, Effect, Schema } from "effect";
+import { identity } from "effect/Function";
+export class Cache extends Context.Service<Cache, { readonly size: number }>()("Cache") {}
+export class Item extends Schema.TaggedClass<Item>()("Item", { id: Schema.String }) {}
+declare const eff: Effect.Effect<number>;
+declare const step: (e: Effect.Effect<number>) => Effect.Effect<number>;
+declare const id: (x: number) => number;
+export const piped = step(step(eff));
+export const wrapped = identity(identity(1));
+TS
+compare --noEmit -p rule.json
+grep -q 'warning TS377049:' got
+grep -q 'warning TS377050:' got
+grep -q '\`eff.pipe(...)\`' got
+# Per-file plugin options: identifier key pattern and pipeableMinArgCount.
+cat > keyopts.json <<'JSON'
+{"compilerOptions":{"module":"preserve","strict":true,"skipLibCheck":true,"types":[],
+"plugins":[{"name":"@effect/language-service","diagnostics":true,
+"keyPatterns":[{"target":"service","pattern":"identifier"}],"pipeableMinArgCount":1,
+"diagnosticSeverity":{"deterministicKeys":"warning","missedPipeableOpportunity":"warning"}}]},
+"files":["options.ts"]}
+JSON
+cat > options.ts <<'TS'
+// @effect-diagnostics deterministicKeys:warning
+// @effect-diagnostics missedPipeableOpportunity:warning
+import { Context, Effect } from "effect";
+export class Keyed extends Context.Service<Keyed, {}>()("WrongKey") {}
+declare const e: Effect.Effect<number>;
+declare const once: (e: Effect.Effect<number>) => Effect.Effect<string>;
+export const single = once(e);
+TS
+compare --noEmit -p keyopts.json
+grep -q 'warning TS377049:' got
+grep -q 'warning TS377050:' got
+grep -q '\`Keyed\`' got
+# React hook names end a pipeable run only when the program references React.
+mkdir -p node_modules/react
+echo '{"name":"react","version":"19.0.0","types":"index.d.ts"}' > node_modules/react/package.json
+echo 'export declare function useThing<T>(v: T): T;' > node_modules/react/index.d.ts
+cat > hooks.ts <<'TS'
+// @effect-diagnostics deterministicKeys:off
+// @effect-diagnostics missedPipeableOpportunity:warning
+import { Effect } from "effect";
+import * as React from "react";
+declare function useThing<A>(e: Effect.Effect<A>): A;
+declare function useful<A>(e: Effect.Effect<A>): A;
+export const hook = useThing(Effect.asVoid(Effect.succeed(1)));
+export const ok = useful(Effect.asVoid(Effect.succeed(1)));
+TS
+cat > hooks.json <<'JSON'
+{"compilerOptions":{"module":"preserve","strict":true,"skipLibCheck":true,"types":[],
+"plugins":[{"name":"@effect/language-service","diagnostics":true,
+"diagnosticSeverity":{"missedPipeableOpportunity":"warning"}}]},
+"files":["hooks.ts"]}
+JSON
+compare --noEmit -p hooks.json
+test "$(grep -c 'TS377050:' got)" = 1
+grep -q '\`Effect.succeed(1).pipe(...)\`' got
+rm -rf node_modules/react
 # No plugin: no provider is needed.
 cp "$ftl" ./alone
 echo '{"extends":"./base.json","compilerOptions":{"plugins":[]},"files":["test.ts"]}' > plain.json
