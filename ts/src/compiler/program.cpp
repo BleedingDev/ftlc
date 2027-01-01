@@ -667,6 +667,15 @@ Slice<Diagnostic*> Program::with_bind_diagnostics(SourceFile* source_file, Slice
     if (auto is_check_js = is_js && is_check_js_enabled_for_file(source_file, compiler_options))
         diags.push_all(source_file->jsdoc_diagnostics());
     auto [filtered, directives_by_line] = get_diagnostics_with_preceding_directives(source_file, diags);
+    if (EffectNative::checking(this)) {
+        EffectNative::collect_for_file(this, source_file);
+        if (auto [findings, has_findings] = effect_findings.load(source_file);
+            len(source_file->comment_directives) && has_findings && len(findings)) {
+            auto used = get_diagnostics_with_preceding_directives(source_file, findings).b;
+            for (auto [line, directive] : used)
+                if (directive.kind == CommentDirectiveKindIgnore) directives_by_line.set(line, directive);
+        }
+    }
     for (auto [_, directive] : directives_by_line)
         if (directive.kind == CommentDirectiveKindExpectError)
             filtered.push(new_diagnostic(source_file, directive.loc, Unused_ts_expect_error_directive, nullptr));

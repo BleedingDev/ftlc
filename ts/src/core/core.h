@@ -47,6 +47,7 @@ template <class V> struct PagedLinkStore {
 
 struct PluginImport {
     Str name{};
+    Any raw{};
     u64 hash() const { return hash_all(name); }
 };
 

@@ -132,6 +132,7 @@
 #include "compiler/processing_diagnostic.cpp"
 #include "compiler/program.cpp"
 #include "compiler/check_keys.cpp"
+#include "effect/native.cpp"
 #include "compiler/file_include.cpp"
 #include "compiler/file_loader.cpp"
 #include "compiler/project_reference_file_mapper.cpp"
