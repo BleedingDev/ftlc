@@ -1861,6 +1861,7 @@ struct Relater {
     }
 
     COLD void report_relation_error(Message* message, Type* source, Type* target) {
+        if (c->on_relation_error && error_node) c->on_relation_error(source, target, error_node);
         auto [source_type, target_type] = c->get_type_names_for_error_display(source, target);
         auto generalized_source = source;
         auto generalized_source_type = source_type;

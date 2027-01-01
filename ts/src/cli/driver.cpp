@@ -382,6 +382,8 @@ static const char licenses[] = {
     , '\n', '\n',
 #embed "../../NOTICE.md"
     , '\n', '\n',
+#embed "../licenses/Effect-LICENSE.txt"
+    , '\n', '\n',
 #embed "../licenses/TypeScript-LICENSE.txt"
     , '\n', '\n',
 #embed "../licenses/TypeScript-NOTICE.txt"
@@ -458,6 +460,7 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     if (opts->version == Core::TSTrue || opts->help == Core::TSTrue || opts->all == Core::TSTrue) {
         if (opts->version != Core::TSTrue && opts->all != Core::TSTrue) return print_help(out, pretty), 0;
         out.write_string("ftl-ts " FTL_TS_VERSION " (TypeScript " + Core::version_of_port + ")\n");
+        out.write_string("Effect diagnostics 0.80.0 (native C++)\n");
         if (opts->all == Core::TSTrue) out.write_string(Str(all_options, sizeof all_options));
         return 0;
     }
@@ -584,15 +587,27 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     double t3 = seconds();
     usize m3 = arena_bytes();
     auto diags = prog->get_diagnostics();
+    bool blocking = len(diags) != 0;
+    if (EffectNative::enabled(prog)) {
+        bool effect_blocking = false;
+        auto effect_diags = EffectNative::finish(prog, cmd, config, effect_blocking);
+        if (len(effect_diags)) {
+            diags.push_all(effect_diags);
+            diags = Compiler::sort_and_deduplicate_diagnostics(diags);
+        }
+        blocking = blocking || effect_blocking;
+    }
     Emit::Written written;
     if (auto* o = prog->options(); o->no_emit != Core::TSTrue && o->list_files_only != Core::TSTrue
-        && !(len(diags) && o->no_emit_on_error == Core::TSTrue)) {
+        && !(blocking && o->no_emit_on_error == Core::TSTrue)) {
         Emit::write_files(prog, ::own([&](TsPath::RootedFilePath path, Str text) { return disk.write(path, text); }),
                           written);
+        blocking = blocking || len(written.diagnostics);
         diags.push_all(written.diagnostics);
         diags = Compiler::sort_and_deduplicate_diagnostics(diags);
     }
     report(diags);
+    if (!blocking) fs.errors = 0;
     if (prog->options()->list_emitted_files == Core::TSTrue)
         for (auto file : written.files) out.write_string("TSFILE: " + file + "\n");
     if (auto* o = prog->options(); o->explain_files == Core::TSTrue) prog->explain_files(&out, cwd);
@@ -655,7 +670,7 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
     }
     bool is_all_written = !written.is_incomplete
         && (prog->options()->no_emit == Core::TSTrue || prog->options()->no_emit_on_error != Core::TSTrue);
-    fs.code = !len(diags) ? 0 : is_all_written ? 2 : 1;
+    fs.code = !blocking ? 0 : is_all_written ? 2 : 1;
     if (auto* o = prog->options(); saves && o->diagnostics != Core::TSTrue && o->extended_diagnostics != Core::TSTrue)
         fs.save();
     return fs.code;

@@ -3,6 +3,14 @@
 // Based on Microsoft TypeScript, Copyright (c) Microsoft Corporation, licensed under Apache-2.0.
 // Translated to C++ and modified by Rysana, Inc. in 2026. See NOTICE.md.
 
+namespace EffectNative {
+bool enabled(Compiler::Program* program);
+void record_relation_error(Checker::Type* source, Checker::Type* target, Ast::Node* error_node);
+void collect_for_file(Compiler::Program* program, Ast::SourceFile* source_file);
+Slice<Ast::Diagnostic*> finish(Compiler::Program* program, TsOptions::ParsedCommandLine* command_line, Str config,
+                               bool& blocking);
+}
+
 namespace Checker {
 struct Checker {
     u32 id{};
@@ -12,6 +20,7 @@ struct Checker {
     P<SharedFile> sharing{};
     Func<int(Symbol*, Symbol*)> compare_symbols{};
     Func<int(Slice<Symbol*>, Slice<Symbol*>)> compare_symbol_chains{};
+    Func<void(Type*, Type*, Ast::Node*)> on_relation_error{};
     u32 type_count{};
     u32 symbol_count{};
     u32 signature_count{};

@@ -301,8 +301,20 @@ struct FS : Vfs::FS {
             if (folder.n > 1 && !Strings::has_prefix(file, folder + "/")) output_folders.push(folder);
         Slice<Xxh3::Uint128> good;
         failed = make_map<Xxh3::Uint128, Str>();
+        Collections::Set<Xxh3::Uint128> effect_dirty;
+        bool effect = EffectNative::enabled(program);
         for (auto [i, file] : enumerate(program->get_source_files())) {
             if (!file->is_known && (!program->types_checked || program->skip_type_checking(file))) continue;
+            if (effect) {
+                // Native Effect findings are not stored in file->errors, so a
+                // file with findings must stay dirty and be re-checked.
+                if (auto [findings, has_findings] = program->effect_findings.load(file);
+                    has_findings && len(findings)) {
+                    effect_dirty.add(keys[i]);
+                    effect_dirty.add(with_declarations(keys[i]));
+                    continue;
+                }
+            }
             if (len(file->errors)) {
                 Writer w;
                 for (auto error : file->errors) put(w, file, error);
@@ -316,7 +328,7 @@ struct FS : Vfs::FS {
         for (auto& k : good) is_new.add(k);
         learn_shapes(program);
         for (auto& k : known)
-            if (len(good) < 8 * len(keys) && !is_new.has(k)) good.push(k);
+            if (len(good) < 8 * len(keys) && !is_new.has(k) && !effect_dirty.has(k)) good.push(k);
         known = good;
     }
     void learn_shapes(Compiler::Program* program) {

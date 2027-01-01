@@ -146,7 +146,8 @@ Fields parse(Str text) {
                  {"typesVersions", &Fields::types_versions}, {"imports", &Fields::imports},
                  {"exports", &Fields::exports}, {"dependencies", &Fields::dependencies},
                  {"peerDependencies", &Fields::peer_dependencies},
-                 {"optionalDependencies", &Fields::optional_dependencies}};
+                 {"optionalDependencies", &Fields::optional_dependencies},
+                 {"devDependencies", &Fields::dev_dependencies}};
     Json j{text};
     Fields f;
     j.object([&](Str k) {

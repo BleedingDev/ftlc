@@ -80,6 +80,8 @@ struct ProcessedFiles {
 
 struct Program : OutputPaths::OutputPathsHost, ProcessedFiles {
     ProgramConfig opts{};
+    // Findings recorded by checker workers for Effect's @ts-expect-error accounting.
+    Collections::SyncMap<SourceFile*, Slice<Diagnostic*>> effect_findings{};
     ProgramHosts hosts{};
     Module::DefaultResolver* resolver{};
     IncludeProcessor include_processor{};
