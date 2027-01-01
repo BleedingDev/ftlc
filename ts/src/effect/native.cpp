@@ -6,23 +6,14 @@
 
 namespace EffectNative {
 
-// Per-program caches for work shared by many rules over the same file. Entries
-// are created while the file's owning checker is live and dropped when the
-// program's diagnostics are finished, so the slices never outlive their AST.
-static Sync_::Mutex g_shared_mu;
+// Rules for one file run on its owning checker's thread, so the AST node
+// list and pipe-flow list a file shares across those rules live in thread
+// storage and are replaced when the thread moves to another file or program.
 static std::atomic<u64> g_shared_generation{1};
-struct SharedLock {
-    SharedLock() { g_shared_mu.lock(); }
-    ~SharedLock() { g_shared_mu.unlock(); }
-};
-static HashMap<Ast::SourceFile*, Slice<Ast::Node*>> g_nodes_by_file;
-static bool g_nodes_ready{};
-static void clear_shared_caches() {
-    SharedLock lock;
-    g_nodes_by_file.release();
-    g_nodes_ready = false;
-}
-static void clear_shared_flows();
+static thread_local Ast::SourceFile* g_nodes_file;
+static thread_local Slice<Ast::Node*> g_nodes_for_file;
+static thread_local u64 g_nodes_generation;
+
 
 enum Severity : u8 { SeverityOff, SeverityWarning, SeverityError, SeveritySuggestion, SeverityMessage, SeveritySkipFile };
 
@@ -1297,21 +1288,13 @@ struct CallSite {
 
 static Slice<Ast::Node*> collect_nodes(Ast::SourceFile* sf) {
     if (!sf) return {};
-    {
-        SharedLock lock;
-        if (g_nodes_ready)
-            if (auto [cached, ok] = g_nodes_by_file.find(sf); ok) return cached;
-    }
+    u64 generation = g_shared_generation.load(std::memory_order_relaxed);
+    if (g_nodes_generation == generation && g_nodes_file == sf) return g_nodes_for_file;
     Slice<Ast::Node*> nodes{};
     walk(sf, [&](Ast::Node* n) { nodes.push(n); });
-    {
-        SharedLock lock;
-        if (!g_nodes_ready) {
-            g_nodes_by_file = make_map<Ast::SourceFile*, Slice<Ast::Node*>>();
-            g_nodes_ready = true;
-        }
-        g_nodes_by_file.set(sf, nodes);
-    }
+    g_nodes_for_file = nodes;
+    g_nodes_file = sf;
+    g_nodes_generation = generation;
     return nodes;
 }
 static bool function_is_effect_callback(Ast::Node* fn) {
@@ -9415,13 +9398,11 @@ struct PFlow {
     Slice<PFlowStep> steps{};
     Checker::Type* subject_type{};
 };
-static HashMap<Ast::SourceFile*, Slice<PFlow>> g_flows_by_file;
-static bool g_flows_ready{};
-static void clear_shared_flows() {
-    SharedLock lock;
-    g_flows_by_file.release();
-    g_flows_ready = false;
-}
+static thread_local Ast::SourceFile* g_flows_file;
+static thread_local Slice<PFlow> g_flows_for_file;
+static thread_local bool g_flows_valid;
+static thread_local u64 g_flows_generation;
+
 
 static Checker::Signature* pflow_raw_signature(Checker::Signature* sig) {
     while (sig && sig->target) sig = sig->target;
@@ -10679,11 +10660,8 @@ static bool pflow_build_effect_fn_flow(Checker::Checker* c, Ast::Node* node, PFl
     return true;
 }
 static Slice<PFlow> pflow_build_flows(Checker::Checker* c, Ast::SourceFile* sf) {
-    if (sf) {
-        SharedLock lock;
-        if (g_flows_ready)
-            if (auto [cached, ok] = g_flows_by_file.find(sf); ok) return cached;
-    }
+    u64 generation = g_shared_generation.load(std::memory_order_relaxed);
+    if (sf && g_flows_valid && g_flows_generation == generation && g_flows_file == sf) return g_flows_for_file;
     Slice<PFlow> result{};
     Slice<PFlowDraft*> owned{};
     Slice<PFlowWork> queue{};
@@ -10803,12 +10781,10 @@ static Slice<PFlow> pflow_build_flows(Checker::Checker* c, Ast::SourceFile* sf) 
     Slices::sort_func(result, [](const PFlow& a, const PFlow& b) { return a.node->pos() < b.node->pos(); });
     for (auto d : owned) delete d.get();
     if (sf) {
-        SharedLock lock;
-        if (!g_flows_ready) {
-            g_flows_by_file = make_map<Ast::SourceFile*, Slice<PFlow>>();
-            g_flows_ready = true;
-        }
-        g_flows_by_file.set(sf, result);
+        g_flows_for_file = result;
+        g_flows_valid = true;
+        g_flows_file = sf;
+        g_flows_generation = generation;
     }
     return result;
 }
@@ -17710,8 +17686,6 @@ void collect_for_file(Compiler::Program* prog, Ast::SourceFile* sf) {
         if (!g_initialized) {
             g_initialized = true;
             g_shared_generation.fetch_add(1, std::memory_order_relaxed);
-            clear_shared_caches();
-            clear_shared_flows();
             g_options = ParseOptions(prog && prog->opts.config ? prog->opts.config : nullptr);
             g_diags = {};
             g_blocking = false;
@@ -17926,8 +17900,6 @@ Slice<Ast::Diagnostic*> finish(Compiler::Program* prog, TsOptions::ParsedCommand
     Options opts = ParseOptions(cmd);
     if (opts.present && opts.diagnostics) validate_effect_rule_names(cmd, opts, out, blocking);
     // Reset for the next top-level invocation (watch mode).
-    clear_shared_caches();
-    clear_shared_flows();
     g_initialized = false;
     g_diags = {};
     g_blocking = false;
