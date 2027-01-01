@@ -6,6 +6,24 @@
 
 namespace EffectNative {
 
+// Per-program caches for work shared by many rules over the same file. Entries
+// are created while the file's owning checker is live and dropped when the
+// program's diagnostics are finished, so the slices never outlive their AST.
+static Sync_::Mutex g_shared_mu;
+static std::atomic<u64> g_shared_generation{1};
+struct SharedLock {
+    SharedLock() { g_shared_mu.lock(); }
+    ~SharedLock() { g_shared_mu.unlock(); }
+};
+static HashMap<Ast::SourceFile*, Slice<Ast::Node*>> g_nodes_by_file;
+static bool g_nodes_ready{};
+static void clear_shared_caches() {
+    SharedLock lock;
+    g_nodes_by_file.release();
+    g_nodes_ready = false;
+}
+static void clear_shared_flows();
+
 enum Severity : u8 { SeverityOff, SeverityWarning, SeverityError, SeveritySuggestion, SeverityMessage, SeveritySkipFile };
 
 static Severity parse_severity(Str s) {
@@ -760,10 +778,50 @@ struct RuleContext {
 static Ast::Node* skip_parens(Ast::Node* n) {
     return n ? Ast::skip_parentheses(n) : nullptr;
 }
+// Package and module identity of a source file never changes during a run, but
+// the checks are string scans on long paths that rules reach millions of times.
+struct EffectFileClass {
+    u8 state{}; // 0 unknown, 1 ready
+    bool effect_pkg{};
+    bool any_effect_pkg{};
+    Str module{};
+};
+static thread_local HashMap<Ast::SourceFile*, EffectFileClass> g_file_class;
+static thread_local bool g_file_class_ready;
+static thread_local u64 g_file_class_generation;
+static EffectFileClass& effect_file_class(Ast::SourceFile* f) {
+    u64 generation = g_shared_generation.load(std::memory_order_relaxed);
+    if (!g_file_class_ready || g_file_class_generation != generation) {
+        g_file_class.release();
+        g_file_class = make_map<Ast::SourceFile*, EffectFileClass>(128);
+        g_file_class_ready = true;
+        g_file_class_generation = generation;
+    }
+    EffectFileClass& entry = g_file_class.ref(f);
+    if (entry.state) return entry;
+    entry.state = 1;
+    Str n = f->file_name();
+    entry.effect_pkg = Strings::contains(n, "/node_modules/effect/");
+    entry.any_effect_pkg = entry.effect_pkg || Strings::contains(n, "/node_modules/@effect/");
+    static const char* exts[] = {".d.ts", ".d.mts", ".d.cts", ".ts", ".mts", ".cts"};
+    for (auto ext : exts) {
+        Str e = Str(ext, int(strlen(ext)));
+        if (!Strings::has_suffix(n, e)) continue;
+        Str rest{n.p, n.n - e.n};
+        int slash = -1;
+        for (int i = rest.n - 1; i >= 0; --i)
+            if (rest[i] == '/') {
+                slash = i;
+                break;
+            }
+        entry.module = Str{rest.p + slash + 1, rest.n - slash - 1};
+        break;
+    }
+    return entry;
+}
 static bool is_effect_package_file(Ast::SourceFile* f) {
     if (!f) return false;
-    Str n = f->file_name();
-    return Strings::contains(n, "/node_modules/effect/") || Strings::contains(n, "/node_modules/@effect/");
+    return effect_file_class(f).any_effect_pkg;
 }
 static Ast::Symbol* alias_target_of(Checker::Checker* c, Ast::Symbol* sym) {
     if (sym && (sym->flags() & Ast::SymbolFlagsAlias)) {
@@ -828,11 +886,12 @@ static bool parse_variance_struct(Checker::Checker* c, Checker::Type* t, EffectP
     out = EffectParts{a, e, r};
     return true;
 }
-static bool effect_type(Checker::Checker* c, Checker::Type* t, EffectParts& out) {
+static bool effect_type_uncached(Checker::Checker* c, Checker::Type* t, EffectParts& out) {
     if (!t) return false;
     if (auto vs = c->get_type_of_property_of_type(t, "~effect/Effect"))
         if (parse_variance_struct(c, vs, out)) return true;
-    // Effect v3: the variance structure is exposed through a property whose type has _A/_E/_R.
+    // Some Effect types (for example Stream's variance view) expose the
+    // structure through a regular property rather than the marker.
     auto props = c->get_properties_of_type(t);
     for (auto p : props) {
         if (!(p->flags() & Ast::SymbolFlagsProperty)) continue;
@@ -841,6 +900,28 @@ static bool effect_type(Checker::Checker* c, Checker::Type* t, EffectParts& out)
         if (parse_variance_struct(c, pt, out)) return true;
     }
     return false;
+}
+struct EffectProbe {
+    u8 state{}; // 0 unknown, 1 no, 2 yes
+    EffectParts parts{};
+};
+static thread_local HashMap<Checker::Type*, EffectProbe> g_effect_probe;
+static thread_local bool g_effect_probe_ready;
+static thread_local u64 g_effect_probe_generation;
+static bool effect_type(Checker::Checker* c, Checker::Type* t, EffectParts& out) {
+    if (!t) return false;
+    u64 generation = g_shared_generation.load(std::memory_order_relaxed);
+    if (!g_effect_probe_ready || g_effect_probe_generation != generation) {
+        g_effect_probe.release();
+        g_effect_probe = make_map<Checker::Type*, EffectProbe>(128);
+        g_effect_probe_ready = true;
+        g_effect_probe_generation = generation;
+    }
+    EffectProbe& probe = g_effect_probe.ref(t);
+    if (!probe.state) probe.state = effect_type_uncached(c, t, probe.parts) ? 2 : 1;
+    if (probe.state != 2) return false;
+    out = probe.parts;
+    return true;
 }
 static bool strict_effect_type(Checker::Checker* c, Checker::Type* t, EffectParts& out) {
     if (!t) return false;
@@ -891,7 +972,7 @@ static bool parse_layer_variance_struct(Checker::Checker* c, Checker::Type* t, L
     out = LayerParts{r_out, e, r_in};
     return true;
 }
-static bool layer_type(Checker::Checker* c, Checker::Type* t, LayerParts& out) {
+static bool layer_type_uncached(Checker::Checker* c, Checker::Type* t, LayerParts& out) {
     if (!t) return false;
     if (auto vs = c->get_type_of_property_of_type(t, "~effect/Layer"))
         if (parse_layer_variance_struct(c, vs, out)) return true;
@@ -903,6 +984,28 @@ static bool layer_type(Checker::Checker* c, Checker::Type* t, LayerParts& out) {
         if (parse_layer_variance_struct(c, pt, out)) return true;
     }
     return false;
+}
+struct LayerProbe {
+    u8 state{}; // 0 unknown, 1 no, 2 yes
+    LayerParts parts{};
+};
+static thread_local HashMap<Checker::Type*, LayerProbe> g_layer_probe;
+static thread_local bool g_layer_probe_ready;
+static thread_local u64 g_layer_probe_generation;
+static bool layer_type(Checker::Checker* c, Checker::Type* t, LayerParts& out) {
+    if (!t) return false;
+    u64 generation = g_shared_generation.load(std::memory_order_relaxed);
+    if (!g_layer_probe_ready || g_layer_probe_generation != generation) {
+        g_layer_probe.release();
+        g_layer_probe = make_map<Checker::Type*, LayerProbe>(128);
+        g_layer_probe_ready = true;
+        g_layer_probe_generation = generation;
+    }
+    LayerProbe& probe = g_layer_probe.ref(t);
+    if (!probe.state) probe.state = layer_type_uncached(c, t, probe.parts) ? 2 : 1;
+    if (probe.state != 2) return false;
+    out = probe.parts;
+    return true;
 }
 static bool is_pipeable_type(Checker::Checker* c, Checker::Type* t) {
     if (!t) return false;
@@ -1193,8 +1296,22 @@ struct CallSite {
 };
 
 static Slice<Ast::Node*> collect_nodes(Ast::SourceFile* sf) {
+    if (!sf) return {};
+    {
+        SharedLock lock;
+        if (g_nodes_ready)
+            if (auto [cached, ok] = g_nodes_by_file.find(sf); ok) return cached;
+    }
     Slice<Ast::Node*> nodes{};
     walk(sf, [&](Ast::Node* n) { nodes.push(n); });
+    {
+        SharedLock lock;
+        if (!g_nodes_ready) {
+            g_nodes_by_file = make_map<Ast::SourceFile*, Slice<Ast::Node*>>();
+            g_nodes_ready = true;
+        }
+        g_nodes_by_file.set(sf, nodes);
+    }
     return nodes;
 }
 static bool function_is_effect_callback(Ast::Node* fn) {
@@ -3358,7 +3475,7 @@ static bool is_effect_package_export(Checker::Checker* c, Ast::Node* node, const
     if (!sym || sym->name() != sstr(name)) return false;
     for (auto d : sym->declarations()) {
         auto f = Ast::get_source_file_of_node(d);
-        if (f && Strings::contains(f->file_name(), "/node_modules/effect/")) return true;
+        if (f && effect_file_class(f).effect_pkg) return true;
     }
     return false;
 }
@@ -3375,7 +3492,7 @@ static bool is_effect_pipe_namespace_export(Checker::Checker* c, Ast::Node* node
         return false;
     return is_effect_package_export(c, node, "pipe");
 }
-static bool is_effect_module_api(Checker::Checker* c, Ast::Node* node, const char* module, const char* api) {
+static bool is_effect_module_api_uncached(Checker::Checker* c, Ast::Node* node, const char* module, const char* api) {
     if (!node) return false;
     node = skip_parens(node);
     if (!node) return false;
@@ -3394,6 +3511,39 @@ static bool is_effect_module_api(Checker::Checker* c, Ast::Node* node, const cha
         if (exported_target && same_symbol(c, exported_target, target)) return true;
     }
     return false;
+}
+struct ModApiEntry {
+    Str module;
+    Str api;
+    bool result{};
+};
+static thread_local HashMap<Ast::Node*, Slice<ModApiEntry>> g_modapi_cache;
+static thread_local Ast::SourceFile* g_modapi_file;
+static thread_local u64 g_modapi_generation;
+static void reset_modapi_for(Ast::SourceFile* sf) {
+    u64 generation = g_shared_generation.load(std::memory_order_relaxed);
+    if (g_modapi_file == sf && g_modapi_generation == generation) return;
+    g_modapi_cache.release();
+    g_modapi_cache = make_map<Ast::Node*, Slice<ModApiEntry>>(256);
+    g_modapi_file = sf;
+    g_modapi_generation = generation;
+}
+static bool is_effect_module_api(Checker::Checker* c, Ast::Node* node, const char* module, const char* api) {
+    if (!node) return false;
+    node = skip_parens(node);
+    if (!node) return false;
+    Str api_name{api, int(strlen(api))};
+    if (node->kind == Ast::KindPropertyAccessExpression) {
+        auto pa = node->as_property_access_expression();
+        if (pa->name() && pa->name()->text() != api_name) return false;
+    }
+    Str mod{module, int(strlen(module))};
+    Slice<ModApiEntry>& entries = g_modapi_cache.ref(node);
+    for (auto& entry : entries)
+        if (entry.module == mod && entry.api == api_name) return entry.result;
+    bool result = is_effect_module_api_uncached(c, node, module, api);
+    entries.push(ModApiEntry{mod, api_name, result});
+    return result;
 }
 static bool is_option_api(Checker::Checker* c, Ast::Node* node, const char* api) {
     return is_effect_module_api(c, node, "Option", api);
@@ -3441,8 +3591,41 @@ struct FlowStep {
     bool data_first{};
     bool curried{};
 };
+struct DataFirstEntry {
+    u8 state{}; // 1 fresh, 2 yes, 3 no
+    Checker::Checker* owner{};
+    const char* module{};
+    const char* api{};
+    int min_args{};
+};
+static thread_local HashMap<Ast::Node*, DataFirstEntry> g_data_first_api;
+static thread_local bool g_data_first_api_ready;
+static thread_local u64 g_data_first_api_generation;
 static bool data_first_api(Checker::Checker* c, Ast::Node* callee, const char*& module, const char*& api,
                            int& min_args) {
+    if (!callee) return false;
+    u64 generation = g_shared_generation.load(std::memory_order_relaxed);
+    if (!g_data_first_api_ready || g_data_first_api_generation != generation) {
+        g_data_first_api.release();
+        g_data_first_api = make_map<Ast::Node*, DataFirstEntry>(1024);
+        g_data_first_api_ready = true;
+        g_data_first_api_generation = generation;
+    }
+    DataFirstEntry& entry = g_data_first_api.ref(callee);
+    if (!entry.state || entry.owner != c) {
+        entry.owner = c;
+        entry.state = 1;
+        entry.module = nullptr;
+        entry.api = nullptr;
+        entry.min_args = 0;
+    }
+    if (entry.state == 2) {
+        module = entry.module;
+        api = entry.api;
+        min_args = entry.min_args;
+        return true;
+    }
+    if (entry.state == 3) return false;
     static const struct { const char* module; const char* api; int min_args; } table[] = {
         {"Effect", "flatMap", 2}, {"Effect", "andThen", 2}, {"Effect", "map", 2},
         {"Effect", "mapError", 2}, {"Effect", "mapEager", 2}, {"Effect", "mapErrorEager", 2},
@@ -3455,14 +3638,29 @@ static bool data_first_api(Checker::Checker* c, Ast::Node* callee, const char*& 
         {"Effect", "provideService", 3}, {"Effect", "catchTag", 3}, {"Effect", "catch", 2},
         {"Effect", "catchAll", 2}, {"Effect", "onExit", 2}, {"Option", "match", 2},
     };
+    // Most call expressions are not Effect APIs. The syntactic callee name and
+    // the resolved symbol name cover direct calls, property accesses and
+    // re-exported aliases, so the module lookup only runs on those few.
+    Str call_name{};
+    if (callee->kind == Ast::KindIdentifier) call_name = callee->text();
+    else if (callee->kind == Ast::KindPropertyAccessExpression) {
+        auto pa = callee->as_property_access_expression();
+        if (pa->name()) call_name = pa->name()->text();
+    }
+    Ast::Symbol* callee_symbol = reference_symbol_at_node(c, callee);
+    Str symbol_name = callee_symbol ? callee_symbol->name() : Str{};
     for (auto& e : table) {
+        Str api_name{e.api, int(strlen(e.api))};
+        if (call_name != api_name && symbol_name != api_name) continue;
         if (is_effect_module_api(c, callee, e.module, e.api)) {
-            module = e.module;
-            api = e.api;
-            min_args = e.min_args;
+            entry.state = 2;
+            entry.module = module = e.module;
+            entry.api = api = e.api;
+            entry.min_args = min_args = e.min_args;
             return true;
         }
     }
+    entry.state = 3;
     return false;
 }
 static void append_pipe_step(Ast::Node* arg, Slice<FlowStep>& steps) {
@@ -3599,6 +3797,10 @@ static bool step_has_explicit_type_args(FlowStep& st) {
     return false;
 }
 static Slice<FlowStep> flows_at(Checker::Checker* c, Ast::Node* node, Ast::Node*& subject) {
+    if (!node) {
+        subject = nullptr;
+        return {};
+    }
     Slice<FlowStep> steps{};
     collect_flow_steps(c, node, steps, subject, 0);
     return steps;
@@ -9213,6 +9415,13 @@ struct PFlow {
     Slice<PFlowStep> steps{};
     Checker::Type* subject_type{};
 };
+static HashMap<Ast::SourceFile*, Slice<PFlow>> g_flows_by_file;
+static bool g_flows_ready{};
+static void clear_shared_flows() {
+    SharedLock lock;
+    g_flows_by_file.release();
+    g_flows_ready = false;
+}
 
 static Checker::Signature* pflow_raw_signature(Checker::Signature* sig) {
     while (sig && sig->target) sig = sig->target;
@@ -10470,6 +10679,11 @@ static bool pflow_build_effect_fn_flow(Checker::Checker* c, Ast::Node* node, PFl
     return true;
 }
 static Slice<PFlow> pflow_build_flows(Checker::Checker* c, Ast::SourceFile* sf) {
+    if (sf) {
+        SharedLock lock;
+        if (g_flows_ready)
+            if (auto [cached, ok] = g_flows_by_file.find(sf); ok) return cached;
+    }
     Slice<PFlow> result{};
     Slice<PFlowDraft*> owned{};
     Slice<PFlowWork> queue{};
@@ -10588,6 +10802,14 @@ static Slice<PFlow> pflow_build_flows(Checker::Checker* c, Ast::SourceFile* sf) 
     }
     Slices::sort_func(result, [](const PFlow& a, const PFlow& b) { return a.node->pos() < b.node->pos(); });
     for (auto d : owned) delete d.get();
+    if (sf) {
+        SharedLock lock;
+        if (!g_flows_ready) {
+            g_flows_by_file = make_map<Ast::SourceFile*, Slice<PFlow>>();
+            g_flows_ready = true;
+        }
+        g_flows_by_file.set(sf, result);
+    }
     return result;
 }
 
@@ -13913,22 +14135,10 @@ static void rule_preferTypedSchemaDecoder(RuleContext& ctx) {
     }
 }
 
-static bool path_ends_with_module_ext(Str fn, Str module, const char* ext) {
-    int le = int(strlen(ext));
-    int need = 1 + module.n + le;
-    if (fn.n < need) return false;
-    int at = fn.n - need;
-    return fn.p[at] == '/' && memcmp(fn.p + at + 1, module.p, usize(module.n)) == 0 &&
-           memcmp(fn.p + at + 1 + module.n, ext, usize(le)) == 0;
-}
 static bool is_effect_module_file(Ast::SourceFile* f, Str module) {
     if (!f) return false;
-    Str fn = f->file_name();
-    if (!Strings::contains(fn, "/node_modules/effect/")) return false;
-    static const char* exts[] = {".d.ts", ".d.mts", ".d.cts", ".ts", ".mts", ".cts"};
-    for (auto e : exts)
-        if (path_ends_with_module_ext(fn, module, e)) return true;
-    return false;
+    EffectFileClass& entry = effect_file_class(f);
+    return entry.effect_pkg && entry.module == module;
 }
 static Ast::Symbol* const_alias_target(Checker::Checker* c, Ast::Symbol* sym) {
     Ast::Symbol* seen[32];
@@ -13984,8 +14194,29 @@ static bool can_have_symbol_at_location(Ast::Kind kind) {
         default: return false;
     }
 }
+struct ReferenceSymbolEntry {
+    u8 state{};
+    Checker::Checker* owner{};
+    Ast::Symbol* symbol{};
+};
+static thread_local HashMap<Ast::Node*, ReferenceSymbolEntry> g_reference_symbol;
+static thread_local bool g_reference_symbol_ready;
+static thread_local u64 g_reference_symbol_generation;
 static Ast::Symbol* reference_symbol_at_node(Checker::Checker* c, Ast::Node* node) {
     if (!c || !node) return nullptr;
+    u64 generation = g_shared_generation.load(std::memory_order_relaxed);
+    if (!g_reference_symbol_ready || g_reference_symbol_generation != generation) {
+        g_reference_symbol.release();
+        g_reference_symbol = make_map<Ast::Node*, ReferenceSymbolEntry>(1024);
+        g_reference_symbol_ready = true;
+        g_reference_symbol_generation = generation;
+    }
+    ReferenceSymbolEntry& entry = g_reference_symbol.ref(node);
+    if (entry.state && entry.owner == c) {
+        return entry.symbol;
+    }
+    entry.state = 1;
+    entry.owner = c;
     if (!(node->flags & Ast::NodeFlagsJSDoc) && !can_have_symbol_at_location(node->kind)) return nullptr;
     Ast::Symbol* sym = c->get_symbol_at_location(node);
     if (!sym && node->kind == Ast::KindPropertyAccessExpression) {
@@ -13994,6 +14225,7 @@ static Ast::Symbol* reference_symbol_at_node(Checker::Checker* c, Ast::Node* nod
     }
     sym = alias_target_of(c, sym);
     if (node->kind == Ast::KindIdentifier && !Ast::is_declaration_name(node)) sym = const_alias_target(c, sym);
+    entry.symbol = sym;
     return sym;
 }
 static bool is_effect_api_ref(Checker::Checker* c, Ast::Node* node, const char* module, const char* api) {
@@ -17477,6 +17709,9 @@ void collect_for_file(Compiler::Program* prog, Ast::SourceFile* sf) {
         EffectNativeLock lock(g_effect_mu);
         if (!g_initialized) {
             g_initialized = true;
+            g_shared_generation.fetch_add(1, std::memory_order_relaxed);
+            clear_shared_caches();
+            clear_shared_flows();
             g_options = ParseOptions(prog && prog->opts.config ? prog->opts.config : nullptr);
             g_diags = {};
             g_blocking = false;
@@ -17504,6 +17739,7 @@ void collect_for_file(Compiler::Program* prog, Ast::SourceFile* sf) {
     auto* file_severities = effective_severities(opts, sf->file_name(), base_dir);
     Options file_opts = effective_options(opts, sf->file_name(), base_dir);
     Slice<RelationError> relation_errors = take_relation_errors(sf);
+    reset_modapi_for(sf);
     Slice<Directive*> dirs = collect_directives(sf->text());
     DirectiveSet ds;
     build_directive_set(ds, dirs);
@@ -17690,6 +17926,8 @@ Slice<Ast::Diagnostic*> finish(Compiler::Program* prog, TsOptions::ParsedCommand
     Options opts = ParseOptions(cmd);
     if (opts.present && opts.diagnostics) validate_effect_rule_names(cmd, opts, out, blocking);
     // Reset for the next top-level invocation (watch mode).
+    clear_shared_caches();
+    clear_shared_flows();
     g_initialized = false;
     g_diags = {};
     g_blocking = false;
