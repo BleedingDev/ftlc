@@ -1241,11 +1241,11 @@ static bool type_equivalent_skip(Ast::Node* node) {
     }
 }
 
+static Slice<Ast::Node*> collect_nodes(Ast::SourceFile* sf);
 static void rule_promiseInEffectSuccess(RuleContext& ctx) {
     auto c = ctx.c;
-    Slice<Ast::Node*> nodes{};
-    walk(ctx.sf, [&](Ast::Node* n) { nodes.push(n); });
-    // Post-order: children before parents. walk pushes pre-order; process reversed.
+    Slice<Ast::Node*> nodes = collect_nodes(ctx.sf);
+    // Post-order: children before parents. The collected order is pre-order; process reversed.
     for (int i = len(nodes) - 1; i >= 0; --i) {
         auto node = nodes[i];
         bool m = false;
@@ -1258,12 +1258,7 @@ static void rule_promiseInEffectSuccess(RuleContext& ctx) {
             Ast::is_declaration_name_or_import_property_name(node))
             continue;
         if (type_equivalent_skip(node)) continue;
-        Checker::Type* t = nullptr;
-        if (Ast::is_call_expression(node)) {
-            auto sig = c->get_resolved_signature(node, nullptr, Checker::CheckModeNormal);
-            if (sig) t = c->get_return_type_of_signature(sig);
-        }
-        if (!t) t = c->get_type_of_expression(node);
+        Checker::Type* t = c->get_type_of_expression(node);
         EffectParts effect;
         if (!strict_effect_type(c, t, effect)) continue;
         if (!type_contains_promise(c, effect.a)) continue;
@@ -5568,11 +5563,7 @@ static void rule_effectInFailure(RuleContext& ctx) {
             continue;
         if (type_equivalent_skip(node)) continue;
         if (!node->parent) continue;
-        Checker::Type* t = nullptr;
-        if (Ast::is_call_expression(node)) {
-            auto sig = ctx.c->get_resolved_signature(node, nullptr, Checker::CheckModeNormal);
-            if (sig) t = ctx.c->get_return_type_of_signature(sig);
-        }
+        Checker::Type* t = ctx.c->get_type_of_expression(node);
         if (!t) t = ctx.c->get_type_of_expression(node);
         EffectParts parts{};
         if (!t || !strict_effect_type(ctx.c, t, parts) || !parts.e) continue;
