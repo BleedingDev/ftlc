@@ -10,6 +10,7 @@ struct Declarations : SourceEdits {
         : SourceEdits(file), c(c), checker(checker), found(*checker.findings) {}
     bool drops_exports = false;
     bool drops_comments = false;
+    Ast::Node* commonjs_assignment = nullptr;
     void type_parameters(Ast::Node* n, int at) {
         auto all = type_parameters(n);
         if (len(all) && !is_written(n->type_parameters()[0])) after(at, all);

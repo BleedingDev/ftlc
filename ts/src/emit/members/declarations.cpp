@@ -139,6 +139,21 @@ void members(Ast::Node* n) {
     for (auto m : list->nodes) member(m);
 }
 
+bool prepare_commonjs() {
+    // Mixed exports also need a namespace; emitting only the object would lose those members.
+    auto exports = file->DeclarationBase::symbol->exports();
+    if (SymbolMap::len(exports) != 1) return false;
+    auto symbol = exports->get(internal_symbol_name_export_equals);
+    if (!symbol || len(symbol->declarations()) != 1) return false;
+    auto assignment = symbol->declarations()[0];
+    if (!::Declarations::is_commonjs_module_exports(assignment)
+        || !is_object_literal_expression(assignment->as_binary_expression()->right)
+        || !found.types.has(assignment) || checker.is_internal(assignment->parent))
+        return false;
+    commonjs_assignment = assignment;
+    return true;
+}
+
 bool is_kept(Ast::Node* n) {
     if (!is_written(n) || checker.is_internal(n)) return false;
     return is_export_declaration(n) || is_export_assignment(n) || n->kind == KindNamespaceExportDeclaration
@@ -154,7 +169,7 @@ void statements(Ast::NodeList* list, Ast::Node* container) {
     bool is_top = container == file, is_ambient = container->flags & NodeFlagsAmbient;
     bool is_global = is_module_declaration(container) && is_global_scope_augmentation(container);
     int end = is_top ? src.n : container->end() - 1, slot = after(end);
-    bool has_marker = false, has_hidden = false, is_module = false;
+    bool has_marker = is_top && commonjs_assignment, has_hidden = false, is_module = has_marker;
     for (auto n : list->nodes) {
         if (!is_kept(n)) continue;
         bool is_export = is_export_declaration(n) || is_export_assignment(n);
@@ -173,6 +188,12 @@ void statements(Ast::NodeList* list, Ast::Node* container) {
             continue;
         }
         if (len(comments)) before(n->pos(), n->pos() ? Str("\n") : Str(), std::exchange(comments, Pieces()));
+        if (commonjs_assignment && n == commonjs_assignment->parent) {
+            Str name = unique("_exports", 0);
+            Str type = found.types[commonjs_assignment];
+            change(at(n), n->end(), "declare const " + name + ": " + type + ";\nexport = " + name + ";");
+            continue;
+        }
         if (!is_kept(n)) {
             remove_node(n);
             continue;
