@@ -107,6 +107,8 @@ test ! -s got
 sed 's/"floatingEffect":"suggestion"/"unknownRuleName":"error","nonexistentRule":"error"/' base.json > invalid.json
 compare --noEmit -p invalid.json
 grep -q '^invalid.json.*error TS377134:' got
+compare --noEmit --noCheck -p invalid.json
+grep -q '^invalid.json.*error TS377134:' got
 sed 's/"diagnostics":true/"diagnostics":false/' base.json > next.json
 mv next.json base.json
 compare --noEmit

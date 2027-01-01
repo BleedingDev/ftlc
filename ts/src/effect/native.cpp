@@ -17423,7 +17423,7 @@ static HashMap<Ast::SourceFile*, Slice<RelationError>>* g_relation_errors{};
 bool enabled(Compiler::Program* prog) {
     if (!prog) return false;
     auto* options = prog->options();
-    if (!options || options->no_check == Core::TSTrue || options->list_files_only == Core::TSTrue) return false;
+    if (!options) return false;
     for (auto plugin : options->plugins) {
         if (plugin.name != "@effect/language-service") continue;
         auto* fields = as<TsOptions::JsonMap*>(plugin.raw);
@@ -17435,6 +17435,11 @@ bool enabled(Compiler::Program* prog) {
         return true;
     }
     return false;
+}
+bool checking(Compiler::Program* prog) {
+    if (!enabled(prog)) return false;
+    auto* options = prog->options();
+    return options->no_check != Core::TSTrue && options->list_files_only != Core::TSTrue;
 }
 static void ensure_relation_errors() {
     if (!g_relation_errors) g_relation_errors = create<HashMap<Ast::SourceFile*, Slice<RelationError>>>();
@@ -17467,7 +17472,7 @@ static Slice<RelationError> take_relation_errors(Ast::SourceFile* sf) {
 }
 
 void collect_for_file(Compiler::Program* prog, Ast::SourceFile* sf) {
-    if (!enabled(prog)) return;
+    if (!checking(prog)) return;
     {
         EffectNativeLock lock(g_effect_mu);
         if (!g_initialized) {

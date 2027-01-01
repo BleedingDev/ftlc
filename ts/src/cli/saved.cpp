@@ -302,7 +302,7 @@ struct FS : Vfs::FS {
         Slice<Xxh3::Uint128> good;
         failed = make_map<Xxh3::Uint128, Str>();
         Collections::Set<Xxh3::Uint128> effect_dirty;
-        bool effect = EffectNative::enabled(program);
+        bool effect = EffectNative::checking(program);
         for (auto [i, file] : enumerate(program->get_source_files())) {
             if (!file->is_known && (!program->types_checked || program->skip_type_checking(file))) continue;
             if (effect) {

@@ -667,7 +667,7 @@ Slice<Diagnostic*> Program::with_bind_diagnostics(SourceFile* source_file, Slice
     if (auto is_check_js = is_js && is_check_js_enabled_for_file(source_file, compiler_options))
         diags.push_all(source_file->jsdoc_diagnostics());
     auto [filtered, directives_by_line] = get_diagnostics_with_preceding_directives(source_file, diags);
-    if (EffectNative::enabled(this)) {
+    if (EffectNative::checking(this)) {
         EffectNative::collect_for_file(this, source_file);
         if (auto [findings, has_findings] = effect_findings.load(source_file);
             len(source_file->comment_directives) && has_findings && len(findings)) {

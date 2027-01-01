@@ -115,7 +115,7 @@ struct KeyMaker {
                     if (auto [to, ok] = indices.find(file); file && ok) references[i].files.push(to);
                 });
                 own_text[i] = hash_of_file(files[i], Xxh3::hash_string128(files[i]->text()));
-                if (EffectNative::enabled(program)) {
+                if (EffectNative::checking(program)) {
                     // A rule or policy edit can change TS2578 without changing the source.
                     auto [findings, has_findings] = program->effect_findings.load(files[i]);
                     for (auto d : findings)

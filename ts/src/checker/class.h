@@ -5,6 +5,7 @@
 
 namespace EffectNative {
 bool enabled(Compiler::Program* program);
+bool checking(Compiler::Program* program);
 void record_relation_error(Checker::Type* source, Checker::Type* target, Ast::Node* error_node);
 void collect_for_file(Compiler::Program* program, Ast::SourceFile* source_file);
 Slice<Ast::Diagnostic*> finish(Compiler::Program* program, TsOptions::ParsedCommandLine* command_line, Str config,
