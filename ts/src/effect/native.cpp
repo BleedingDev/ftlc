@@ -7662,6 +7662,17 @@ static void rule_anyUnknownInErrorContext(RuleContext& ctx) {
     Func<void(Ast::Node*)> visit;
     visit = [&](Ast::Node* node) {
         if (!node) return;
+        switch (node->kind) {
+            case Ast::KindStringLiteral:
+            case Ast::KindNumericLiteral:
+            case Ast::KindBigIntLiteral:
+            case Ast::KindNoSubstitutionTemplateLiteral:
+            case Ast::KindRegularExpressionLiteral:
+            case Ast::KindTrueKeyword:
+            case Ast::KindFalseKeyword:
+            case Ast::KindNullKeyword: return;
+            default: break;
+        }
         if (Ast::is_type_node(node)) {
             if (Ast::is_expression_with_type_arguments_in_class_extends_clause(node)) {
                 if (auto expr = node->as_expression_with_type_arguments()->expression) visit(expr);
@@ -7700,15 +7711,14 @@ static void rule_anyUnknownInErrorContext(RuleContext& ctx) {
                 if (t && (strict_effect_type(ctx.c, t, ep) || layer_type(ctx.c, t, lp))) return;
             }
         }
+        if (!Ast::is_expression_node(node)) {
+            node->for_each_child([&](Ast::Node* child) -> bool { visit(child); return false; });
+            return;
+        }
         EffectParts eff{};
         LayerParts lay{};
         bool has_eff = false, has_lay = false;
-        if (node->kind == Ast::KindCallExpression) {
-            auto sig = ctx.c->get_resolved_signature(node, nullptr, Checker::CheckModeNormal);
-            auto rt = sig ? ctx.c->get_return_type_of_signature(sig) : nullptr;
-            if (rt && strict_effect_type(ctx.c, rt, eff)) has_eff = true;
-            else if (rt && layer_type(ctx.c, rt, lay)) has_lay = true;
-        } else {
+        {
             auto t = type_at_node(ctx.c, node);
             if (t && strict_effect_type(ctx.c, t, eff)) has_eff = true;
             else if (t && layer_type(ctx.c, t, lay)) has_lay = true;
@@ -8286,24 +8296,9 @@ static bool is_effect_module_expression(Checker::Checker* c, Ast::Node* node) {
     if (!sym) return false;
     auto target = alias_target_of(c, sym);
     if (!target) return false;
-    for (auto d : target->declarations()) {
-        auto f = Ast::get_source_file_of_node(d);
-        if (!f) continue;
-        Str fn = f->file_name();
-        if (!Strings::contains(fn, "/node_modules/effect/")) continue;
-        static const char* exts[] = {".d.ts", ".d.mts", ".d.cts", ".ts", ".mts", ".cts"};
-        int slash = -1;
-        for (int i = fn.n - 1; i >= 0; --i)
-            if (fn[i] == '/') { slash = i; break; }
-        Str base = fn.from(slash + 1);
-        for (auto e : exts) {
-            Str ext(e, int(strlen(e)));
-            if (Strings::has_suffix(base, ext)) {
-                Str stem = base.to(base.n - ext.n);
-                if (stem == "Effect") return true;
-            }
-        }
-    }
+    Str effect_module = sstr("Effect");
+    for (auto d : target->declarations())
+        if (is_effect_module_file(Ast::get_source_file_of_node(d), effect_module)) return true;
     return false;
 }
 struct MigrationEntry {
