@@ -930,6 +930,60 @@ static bool can_yield_effect_context(Checker::Checker* c, Ast::Node* node);
 static Ast::Symbol* shorthand_value_symbol(Checker::Checker* c, Ast::Node* shorthand);
 static bool fmif_is_identity_callback(Checker::Checker* c, Ast::Node* callback);
 static Ast::Node* object_literal_property_initializer(Ast::Node* node, const char* name);
+// The reference rule engine refuses to type a node that cannot possibly be an
+// Effect or Layer library type, so no checker work runs for it. An array,
+// function, literal, operator expression or plain object literal produces a
+// type that carries neither the `~effect/Effect` nor the `~effect/Layer`
+// variance marker, and object literals are only exempted when a computed or
+// `~effect/` named property could inject one.
+static bool node_cannot_be_effect_library_type(Ast::Node* node) {
+    if (!node) return true;
+    switch (node->kind) {
+        case Ast::KindArrayLiteralExpression:
+        case Ast::KindArrowFunction:
+        case Ast::KindFunctionExpression:
+        case Ast::KindNumericLiteral:
+        case Ast::KindBigIntLiteral:
+        case Ast::KindTemplateExpression:
+        case Ast::KindNoSubstitutionTemplateLiteral:
+        case Ast::KindTrueKeyword:
+        case Ast::KindFalseKeyword:
+        case Ast::KindNullKeyword:
+        case Ast::KindRegularExpressionLiteral:
+        case Ast::KindPrefixUnaryExpression:
+        case Ast::KindVoidExpression:
+        case Ast::KindTypeOfExpression: return true;
+        case Ast::KindStringLiteral: return !node->parent || node->parent->name() != node;
+        case Ast::KindObjectLiteralExpression: {
+            auto obj = node->as_object_literal_expression();
+            if (!obj->properties) return true;
+            for (auto property : obj->properties->nodes) {
+                if (!property) return false;
+                auto name = property->name();
+                if (!name) return false;
+                if (name->kind == Ast::KindComputedPropertyName) return false;
+                if (name->kind == Ast::KindStringLiteral) {
+                    Str n = name->text();
+                    if (n.n >= 8 && memcmp(n.p, "~effect/", 8) == 0) return false;
+                }
+            }
+            return true;
+        }
+        default: return false;
+    }
+}
+// A call expression's type is the return type of its resolved signature, which
+// the main check already cached. Asking for the flow type of the call node
+// instead re-runs contextual inference for its whole subtree, which costs far
+// more than the answer is worth.
+static Checker::Type* expression_type_for_effect_rule(Checker::Checker* c, Ast::Node* node) {
+    if (!c || !node) return nullptr;
+    if (node->kind == Ast::KindCallExpression) {
+        auto sig = c->get_resolved_signature(node, nullptr, Checker::CheckModeNormal);
+        if (sig) return c->get_return_type_of_signature(sig);
+    }
+    return c->get_type_of_expression(node);
+}
 static Checker::Type* type_at_node(Checker::Checker* c, Ast::Node* node) {
     if (!c || !node) return nullptr;
     if (Ast::is_type_node(node)) return c->get_type_from_type_node(node);
@@ -965,16 +1019,8 @@ static bool parse_layer_variance_struct(Checker::Checker* c, Checker::Type* t, L
 }
 static bool layer_type_uncached(Checker::Checker* c, Checker::Type* t, LayerParts& out) {
     if (!t) return false;
-    if (auto vs = c->get_type_of_property_of_type(t, "~effect/Layer"))
-        if (parse_layer_variance_struct(c, vs, out)) return true;
-    auto props = c->get_properties_of_type(t);
-    for (auto p : props) {
-        if (!(p->flags() & Ast::SymbolFlagsProperty) || (p->flags() & Ast::SymbolFlagsOptional)) continue;
-        if (!p->value_declaration()) continue;
-        auto pt = c->get_type_of_symbol(p);
-        if (parse_layer_variance_struct(c, pt, out)) return true;
-    }
-    return false;
+    auto vs = c->get_type_of_property_of_type(t, "~effect/Layer");
+    return vs && parse_layer_variance_struct(c, vs, out);
 }
 struct LayerProbe {
     u8 state{}; // 0 unknown, 1 no, 2 yes
@@ -1258,7 +1304,8 @@ static void rule_promiseInEffectSuccess(RuleContext& ctx) {
             Ast::is_declaration_name_or_import_property_name(node))
             continue;
         if (type_equivalent_skip(node)) continue;
-        Checker::Type* t = c->get_type_of_expression(node);
+        if (node_cannot_be_effect_library_type(node)) continue;
+        Checker::Type* t = expression_type_for_effect_rule(c, node);
         EffectParts effect;
         if (!strict_effect_type(c, t, effect)) continue;
         if (!type_contains_promise(c, effect.a)) continue;
@@ -5568,7 +5615,8 @@ static void rule_effectInFailure(RuleContext& ctx) {
             continue;
         if (type_equivalent_skip(node)) continue;
         if (!node->parent) continue;
-        Checker::Type* t = ctx.c->get_type_of_expression(node);
+        if (node_cannot_be_effect_library_type(node)) continue;
+        Checker::Type* t = expression_type_for_effect_rule(ctx.c, node);
         EffectParts parts{};
         if (!t || !strict_effect_type(ctx.c, t, parts) || !parts.e) continue;
         Slice<Checker::Type*> members = (parts.e->flags() & Checker::TypeFlagsUnion)
@@ -7710,10 +7758,22 @@ static void rule_anyUnknownInErrorContext(RuleContext& ctx) {
             node->for_each_child([&](Ast::Node* child) -> bool { visit(child); return false; });
             return;
         }
+        if (node_cannot_be_effect_library_type(node)) {
+            node->for_each_child([&](Ast::Node* child) -> bool { visit(child); return false; });
+            return;
+        }
         EffectParts eff{};
         LayerParts lay{};
         bool has_eff = false, has_lay = false;
-        {
+        if (node->kind == Ast::KindCallExpression) {
+            // A call's type is its resolved signature's return type, which the
+            // main check already cached; asking for the full flow type instead
+            // re-runs contextual inference for every expression in the tree.
+            auto sig = ctx.c->get_resolved_signature(node, nullptr, Checker::CheckModeNormal);
+            auto rt = sig ? ctx.c->get_return_type_of_signature(sig) : nullptr;
+            if (rt && strict_effect_type(ctx.c, rt, eff)) has_eff = true;
+            else if (rt && layer_type(ctx.c, rt, lay)) has_lay = true;
+        } else {
             auto t = type_at_node(ctx.c, node);
             if (t && strict_effect_type(ctx.c, t, eff)) has_eff = true;
             else if (t && layer_type(ctx.c, t, lay)) has_lay = true;
