@@ -11541,7 +11541,20 @@ Diagnostic* create_mode_mismatch_details(SourceFile* source_file, Node* error_no
 
 Symbol* try_find_ambient_module(Str module_name, bool with_augmentations) {
     if (is_external_module_name_relative(module_name)) return nullptr;
-    auto symbol = get_symbol(globals, Str("\"") + module_name + "\"", SymbolFlagsValueModule);
+    // Ambient modules are keyed by the quoted module name. Building that string
+    // in the arena costs an allocation for every module resolution, so quote into
+    // a stack buffer (the symbol table only reads the name).
+    char quoted[512];
+    Str key{};
+    if (module_name.n + 2 <= int(sizeof quoted)) {
+        quoted[0] = '"';
+        if (module_name.n) memcpy(quoted + 1, module_name.p, usize(module_name.n));
+        quoted[module_name.n + 1] = '"';
+        key = Str(quoted, module_name.n + 2);
+    } else {
+        key = Str("\"") + module_name + "\"";
+    }
+    auto symbol = get_symbol(globals, key, SymbolFlagsValueModule);
     if (with_augmentations) return get_merged_symbol(symbol);
     return symbol;
 }

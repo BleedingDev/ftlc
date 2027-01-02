@@ -4866,13 +4866,16 @@ static bool vitest_any_module(Checker::Checker* c, Ast::Node* node) {
     if (!node) return false;
     auto sym = reference_symbol_at_node(c, node);
     if (!sym) return false;
-    static const char* packages[] = {"vitest", "@vitest/runner", "@effect/vitest"};
+    // Constant needles: the old code rebuilt "/node_modules/<pkg>/" for every
+    // declaration of every node the vitest rules visit.
+    static const Str needles[] = {Str("/node_modules/vitest/"), Str("/node_modules/@vitest/runner/"),
+                                  Str("/node_modules/@effect/vitest/")};
     for (auto d : sym->declarations()) {
         auto f = Ast::get_source_file_of_node(d);
         if (!f) continue;
         Str fn = f->file_name();
-        for (auto pkg : packages)
-            if (Strings::contains(fn, sstr("/node_modules/") + sstr(pkg) + sstr("/"))) return true;
+        for (auto& needle : needles)
+            if (Strings::contains(fn, needle)) return true;
     }
     return false;
 }

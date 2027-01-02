@@ -414,7 +414,7 @@ template <class T> struct Slice {
     Slice all() const { return *this; }
     COLD void reserve(int want) {
         if (want <= c && p) return;
-        int nc = c < 4 ? 4 : c * 2;
+        int nc = c == 0 ? want : c < 4 ? 4 : c * 2;
         if (nc < want) nc = want;
         auto& a = tls_arena;
         usize had = (usize(c) * sizeof(E) + 7) & ~usize(7), more = ((usize(nc) * sizeof(E) + 7) & ~usize(7)) - had;
