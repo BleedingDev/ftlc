@@ -467,7 +467,7 @@ struct CheckerPool {
         after_checking = make_slice<Slice<Diagnostic*>>(checker_count);
         auto& queues = *build<FileQueues>([&](FileQueues& o_) {
             o_.pool = this, o_.files = files;
-            o_.shared = big && !single_threaded;
+            o_.shared = big && !program->options()->checkers && !single_threaded;
         });
         queues.queues = new FileQueues::Queue[usize(checker_count)], queues.count = checker_count;
         queues.nodes = make_slice<int>(len(files));
