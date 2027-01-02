@@ -851,6 +851,9 @@ struct VariableStatement : StatementBase, ModifiersBase, CompositeBase {
          need(&VariableStatement::declaration_list))
 };
 
+struct NodeVisitor;
+NodeVisitor* get_deep_clone_visitor_cached(NodeFactory* f, bool synthetic_location);
+
 struct NodeFactory {
     template <class X, class... A> Node* make(A... fields) { return make_as<X>(X::kind, fields...); }
     template <class X, class... A> Node* make_as(Kind kind, A... fields);
@@ -869,7 +872,9 @@ struct NodeFactory {
     Node* new_source_file(SourceFileParseOptions opts, Str text, NodeList* statements, Node* end_of_file_token);
     CommentRange new_comment_range(Kind kind, int pos, int end);
     void release_arenas() { (*this) = NodeFactory{.hooks = hooks, .node_count = node_count}; }
-    Node* deep_clone_node(Node* node) { return get_deep_clone_visitor(this, true)->visit_node(node); }
+    NodeVisitor* deep_clone_visitor_synth{};
+    NodeVisitor* deep_clone_visitor_plain{};
+    Node* deep_clone_node(Node* node) { return get_deep_clone_visitor_cached(this, true)->visit_node(node); }
     Node* deep_clone_reparse(Node* node);
     ModifierList* deep_clone_reparse_modifiers(ModifierList* modifiers);
     Node* new_token(Kind kind);

@@ -73,7 +73,7 @@ NodeList* map_to_type_nodes(Slice<Type*> list, bool is_bare_list) {
         }
     }
     if (seen_names) {
-        Func<void()> restore_flags = save_restore_flags();
+        auto restore_flags = save_restore_flags();
         ctx->flags |= Nodebuilder::FlagsUseFullyQualifiedType;
         seen_names->values()([&](Slice<SeenName> types) -> bool {
             if (!every(types, [&](SeenName seen) { return types_are_same_reference(types[0].t, seen.t); }))
@@ -639,7 +639,7 @@ Node* create_import_attributes_for_module_specifier(ModuleSpecifierResult result
 }
 
 Node* type_parameter_to_declaration_with_constraint(Type* type_parameter, Node* constraint_node) {
-    Func<void()> restore_flags = save_restore_flags();
+    auto restore_flags = save_restore_flags();
     ctx->flags &= ~Nodebuilder::FlagsWriteTypeParametersInQualifiedName;
     auto modifiers =
         create_modifiers_from_modifier_flags(ch->get_type_parameter_modifiers(type_parameter),
@@ -953,7 +953,7 @@ Node* try_get_this_parameter_declaration(Signature* signature) {
 }
 
 Node* serialize_return_type_for_signature(Signature* signature, bool try_reuse) {
-    Func<void()> restore_flags = save_restore_flags();
+    auto restore_flags = save_restore_flags();
     Node* return_type_node{};
     Type* return_type{};
     if (signature->declaration_ && !node_is_synthesized(signature->declaration_)) {
@@ -1075,7 +1075,7 @@ Node* serialize_type_for_declaration(Node* declaration, Type* t, Symbol* symbol,
         && ch->requires_adding_implicit_undefined(declaration, symbol, ctx->enclosing_declaration);
     if (auto add_undefined_for_parameter = requires_adding_undefined && is_parameter_declaration(declaration))
         t = ch->get_optional_type(t, false);
-    Func<void()> restore_flags = save_restore_flags();
+    auto restore_flags = save_restore_flags();
     if ((t->flags_ & TypeFlagsUniqueESSymbol) && t->symbol_ == symbol
         && (!ctx->enclosing_declaration || Core::some(symbol->declarations(), [&](Node* d) {
                return get_source_file_of_node(d) == ctx->enclosing_file;
@@ -1450,7 +1450,7 @@ Node* create_type_node_from_object_type(Type* t) {
         if (type_element_count != 0) types.push(get_resolved_type_without_abstract_construct_signatures(resolved));
         return type_to_type_node(ch->get_intersection_type(types));
     }
-    Func<void()> restore_flags = save_restore_flags();
+    auto restore_flags = save_restore_flags();
     ctx->flags |= Nodebuilder::FlagsInObjectTypeLiteral;
     auto members = create_type_nodes_from_resolved_type(resolved);
     restore_flags();
@@ -1694,7 +1694,7 @@ Node* type_reference_to_type_node(Type* t) {
                 ++i;
             if (!Slices::equal(outer_type_parameters.sub(start, i), type_arguments.sub(start, i))) {
                 auto type_argument_slice = map_to_type_nodes(type_arguments.sub(start, i), false);
-                Func<void()> restore_flags = save_restore_flags();
+                auto restore_flags = save_restore_flags();
                 ctx->flags |= Nodebuilder::FlagsForbidIndexedAccessSymbolReferences;
                 auto ref = symbol_to_type_node(parent, SymbolFlagsType, type_argument_slice);
                 restore_flags();
@@ -1727,7 +1727,7 @@ Node* type_reference_to_type_node(Type* t) {
         }
         type_argument_nodes = map_to_type_nodes(type_arguments.sub(i, type_parameter_count), false);
     }
-    Func<void()> restore_flags = save_restore_flags();
+    auto restore_flags = save_restore_flags();
     ctx->flags |= Nodebuilder::FlagsForbidIndexedAccessSymbolReferences;
     auto final_ref = symbol_to_type_node(t->symbol_, SymbolFlagsType, type_argument_nodes);
     restore_flags();
@@ -1743,17 +1743,22 @@ Node* visit_and_transform_type(Type* t, Func<Node*(NodeBuilderImpl*, Type*)> tra
     if (ctx->visited_types.has(type_id)) return create_elided_information_placeholder();
     auto is_constructor_object =
         (t->object_flags_ & ObjectFlagsAnonymous) && t->symbol_ && (t->symbol_->flags() & SymbolFlagsClass);
-    CompositeSymbolIdentity* id{};
+    // The identity is only needed after the cache miss; computing the ids here
+    // keeps get_node_id/get_symbol_id assignment order unchanged.
+    bool has_id = false;
+    bool id_from_symbol = false;
+    NodeId id_node{};
+    SymbolId id_symbol{};
     if ((t->object_flags_ & ObjectFlagsReference) && t->as_type_reference()->node) {
-        id = create(CompositeSymbolIdentity{
-            .is_constructor_node = false, .symbol_id = 0, .node_id = get_node_id(t->as_type_reference()->node)});
+        has_id = true;
+        id_node = get_node_id(t->as_type_reference()->node);
     } else if (t->flags_ & TypeFlagsConditional) {
-        id = create(CompositeSymbolIdentity{.is_constructor_node = false,
-                                            .symbol_id = 0,
-                                            .node_id = get_node_id(t->as_conditional_type()->root->node->as_node())});
+        has_id = true;
+        id_node = get_node_id(t->as_conditional_type()->root->node->as_node());
     } else if (!is_array_or_tuple && t->symbol_) {
-        id = create(CompositeSymbolIdentity{
-            .is_constructor_node = is_constructor_object, .symbol_id = get_symbol_id(t->symbol_), .node_id = 0});
+        has_id = true;
+        id_from_symbol = true;
+        id_symbol = get_symbol_id(t->symbol_);
     }
     auto key =
         CompositeTypeCacheIdentity{.type_id = type_id, .flags = ctx->flags, .internal_flags = ctx->internal_flags};
@@ -1782,7 +1787,12 @@ Node* visit_and_transform_type(Type* t, Func<Node*(NodeBuilderImpl*, Type*)> tra
         restore_depth.set([=, this]() mutable { ctx->symbol_depth.set(origin, depth); });
     }
     int depth{};
-    if (id) {
+    CompositeSymbolIdentity* id{};
+    if (has_id) {
+        id = create(CompositeSymbolIdentity{
+            .is_constructor_node = id_from_symbol ? is_constructor_object : false,
+            .symbol_id = id_symbol,
+            .node_id = id_node});
         depth = ctx->symbol_depth[*id];
         if (depth > 10) return create_elided_information_placeholder();
         ctx->symbol_depth.set(*id, depth + 1);

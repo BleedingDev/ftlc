@@ -423,6 +423,12 @@ struct NodeVisitor {
     }
 };
 
+NodeVisitor* get_deep_clone_visitor_cached(NodeFactory* f, bool synthetic_location) {
+    NodeVisitor*& cached = synthetic_location ? f->deep_clone_visitor_synth : f->deep_clone_visitor_plain;
+    if (!cached) cached = get_deep_clone_visitor(f, synthetic_location);
+    return cached;
+}
+
 NodeVisitor* new_node_visitor(Func<Node*(Node*)> visit, NodeFactory* factory, NodeVisitorHooks hooks) {
     if (!factory) factory = create<NodeFactory>();
     return create(NodeVisitor{.on_node = visit, .factory = factory, .hooks = hooks});
@@ -468,7 +474,7 @@ NodeVisitor* get_deep_clone_visitor(NodeFactory* f, bool synthetic_location) {
 
 Node* NodeFactory::deep_clone_reparse(Node* node) {
     if (node) {
-        node = get_deep_clone_visitor(this, false)->visit_node(node);
+        node = get_deep_clone_visitor_cached(this, false)->visit_node(node);
         set_parent_in_children(node);
         node->flags |= NodeFlagsReparsed;
     }
@@ -476,7 +482,7 @@ Node* NodeFactory::deep_clone_reparse(Node* node) {
 }
 
 ModifierList* NodeFactory::deep_clone_reparse_modifiers(ModifierList* modifiers) {
-    return get_deep_clone_visitor(this, false)->visit_nodes(modifiers);
+    return get_deep_clone_visitor_cached(this, false)->visit_nodes(modifiers);
 }
 
 Node* Node::visit_each_child(NodeVisitor* v) {

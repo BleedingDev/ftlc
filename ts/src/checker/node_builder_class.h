@@ -290,7 +290,16 @@ struct NodeBuilderImpl {
     LinkStore<Symbol*, NodeBuilderSymbolLinks> symbol_links{};
     P<NodeBuilderContext> ctx{};
     P<NodeVisitor> clone_binding_name_visitor{};
-    Func<void()> save_restore_flags();
+    struct FlagsRestore {
+        P<NodeBuilderContext> ctx{};
+        Nodebuilder::Flags flags{};
+        Nodebuilder::InternalFlags internal_flags{};
+        void operator()() const {
+            ctx->flags = flags;
+            ctx->internal_flags = internal_flags;
+        }
+    };
+    FlagsRestore save_restore_flags();
     Node* new_string_literal(Str text) { return new_string_literal_ex(text, false); }
     Func<void()> add_symbol_type_to_context(Symbol* symbol, Type* t);
     Tup2<Slice<Symbol*>, Func<void()>> enter_signature_scope(Signature* signature);

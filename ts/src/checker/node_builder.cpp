@@ -124,13 +124,8 @@ NodeBuilderImpl* new_node_builder_impl(Checker* ch, Printer::EmitContext* e) {
     return b;
 }
 
-Func<void()> NodeBuilderImpl::save_restore_flags() {
-    auto flags = ctx->flags;
-    auto internal_flags = ctx->internal_flags;
-    return own([=, this]() mutable {
-        ctx->flags = flags;
-        ctx->internal_flags = internal_flags;
-    });
+NodeBuilderImpl::FlagsRestore NodeBuilderImpl::save_restore_flags() {
+    return FlagsRestore{ctx, ctx->flags, ctx->internal_flags};
 }
 
 Node* TypeAlias::to_type_reference_node(NodeBuilderImpl* b) {
