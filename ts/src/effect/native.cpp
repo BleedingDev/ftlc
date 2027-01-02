@@ -8594,16 +8594,36 @@ static const MigrationEntry k_migrations[] = {
     {"zipRight", 1, "Use Effect.andThen instead of Effect.zipRight."},
 };
 
+// The table is scanned for every property access, so a name-sorted index is
+// built once (thread-safe static init) and searched. It lives outside the arena
+// because the initializing thread's arena is recycled by later checker threads.
 static const MigrationEntry* migration_entry(Str name) {
-    // 175 entries scanned for every property access is measurable; the index is
-    // built once (thread-safe static init) and then only read.
-    static const HashMap<Str, const MigrationEntry*>* index = [] {
-        auto* m = create(make_map<Str, const MigrationEntry*>(512));
-        for (auto& e : k_migrations) m->set(Str(e.name, int(strlen(e.name))), &e);
-        return m;
+    static const int count = int(sizeof(k_migrations) / sizeof(k_migrations[0]));
+    static const MigrationEntry** index = [] {
+        int n = int(sizeof(k_migrations) / sizeof(k_migrations[0]));
+        auto** p = new const MigrationEntry*[n];
+        for (int i = 0; i < n; ++i) p[i] = &k_migrations[i];
+        for (int i = 1; i < n; ++i) {
+            const MigrationEntry* item = p[i];
+            Str item_name{item->name, int(strlen(item->name))};
+            int j = i - 1;
+            while (j >= 0 && Cmp::compare(Str(p[j]->name, int(strlen(p[j]->name))), item_name) > 0) {
+                p[j + 1] = p[j];
+                --j;
+            }
+            p[j + 1] = item;
+        }
+        return p;
     }();
-    auto [found, ok] = index->find(name);
-    return ok ? found : nullptr;
+    int lo = 0, hi = count - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        int c = Cmp::compare(name, Str(index[mid]->name, int(strlen(index[mid]->name))));
+        if (!c) return index[mid];
+        if (c < 0) hi = mid - 1;
+        else lo = mid + 1;
+    }
+    return nullptr;
 }
 static void rule_outdatedApi(RuleContext& ctx) {
     if (!is_effect_v4(ctx.c)) return;
@@ -17735,36 +17755,6 @@ static int find_json_key(Str text, int from, Str name) {
     if (q >= text.n || text[q] != ':') return -1;
     return pos;
 }
-#if !defined(__wasm__)
-#include <time.h>
-#endif
-struct RuleProf { long long ns{}; long long bytes{}; int calls{}; int hits{}; };
-static std::mutex g_prof_mu;
-static HashMap<Str, RuleProf>* g_prof{};
-static int g_prof_on{-1};
-static bool prof_on() {
-    if (g_prof_on < 0) { const char* v = getenv("FTL_RULEPROF"); g_prof_on = v && *v == '1'; }
-    return g_prof_on;
-}
-static long long prof_now() {
-#if !defined(__wasm__)
-    timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-#else
-    return 0;
-#endif
-}
-static void prof_report() {
-    if (!g_prof) return;
-    Slice<Tup2<Str, RuleProf>> rows{};
-    for (int i = 0; i < g_prof->r->used; ++i) { auto& e = g_prof->r->e[i]; if (e.dead()) continue; rows.push(Tup2<Str, RuleProf>{Str(e.k), RuleProf(e.v)}); }
-    Slices::sort_func(rows, [](Tup2<Str, RuleProf> a, Tup2<Str, RuleProf> b) { return a.b.bytes > b.b.bytes; });
-    fprintf(stderr, "RULEPROF total=%lld\n", (long long)arena_bytes());
-    for (auto& r : rows)
-        fprintf(stderr, "RULE %.*s calls=%d ms=%.1f MB=%.1f hits=%d\n", r.a.n, r.a.p ? r.a.p : "",
-                r.b.calls, r.b.ns / 1e6, r.b.bytes / 1048576.0, r.b.hits);
-    fflush(stderr);
-    g_prof->release(); g_prof = nullptr;
-}
 static bool g_initialized;
 static Options g_options;
 static Slice<Ast::Diagnostic*> g_diags;
@@ -17878,18 +17868,7 @@ void collect_for_file(Compiler::Program* prog, Ast::SourceFile* sf) {
         Slice<Hit> hits{};
         HashMap<Ast::Node*, bool> matched = make_map<Ast::Node*, bool>();
         RuleContext ctx{c, sf, &hits, &matched, &file_opts, relation_errors};
-        bool prof = prof_on();
-        long long p_ns = 0; usize p_mem = 0;
-        if (prof) { p_ns = prof_now(); p_mem = arena_bytes(); }
         fn(ctx);
-        if (prof) {
-            long long d = prof_now() - p_ns;
-            long long db = (long long)arena_bytes() - (long long)p_mem;
-            std::lock_guard<std::mutex> lk(g_prof_mu);
-            if (!g_prof) g_prof = create(make_map<Str, RuleProf>(256));
-            RuleProf& rp = g_prof->ref(name);
-            rp.ns += d; rp.bytes += db; ++rp.calls; rp.hits += len(hits);
-        }
         for (auto& h : hits) {
             int line = Scanner::get_ecma_line_of_position(sf, h.start);
             Severity eff = ds_effective(ds, name, line, configured, true);
@@ -18052,7 +18031,6 @@ Slice<Ast::Diagnostic*> finish(Compiler::Program* prog, TsOptions::ParsedCommand
     Slice<Ast::Diagnostic*> out = g_diags;
     blocking = g_blocking;
     Options opts = ParseOptions(cmd);
-    if (prof_on()) prof_report();
     if (opts.present && opts.diagnostics) validate_effect_rule_names(cmd, opts, out, blocking);
     // Reset for the next top-level invocation (watch mode).
     g_initialized = false;
