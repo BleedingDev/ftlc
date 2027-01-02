@@ -3712,6 +3712,25 @@ static bool data_first_api(Checker::Checker* c, Ast::Node* callee, const char*& 
         entry.state = 3;
         return false;
     }
+    // The declared name of an exported API is almost always its export name, so
+    // the table can be matched against that name directly instead of asking the
+    // module export tables about every entry in turn (`try` is the exception:
+    // it is declared as `try_`, handled by the slow loop below).
+    for (auto& e : table) {
+        if (callee_symbol->name() != Str(e.api, int(strlen(e.api)))) continue;
+        bool declared_here = false;
+        for (auto d : callee_symbol->declarations())
+            if (is_effect_module_file(Ast::get_source_file_of_node(d), Str(e.module, int(strlen(e.module))))) {
+                declared_here = true;
+                break;
+            }
+        if (!declared_here) continue;
+        entry.state = 2;
+        entry.module = module = e.module;
+        entry.api = api = e.api;
+        entry.min_args = min_args = e.min_args;
+        return true;
+    }
     for (auto& e : table) {
         if (is_effect_module_api(c, callee, e.module, e.api)) {
             entry.state = 2;
