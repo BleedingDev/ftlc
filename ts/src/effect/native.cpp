@@ -3554,8 +3554,12 @@ struct ModApiEntry {
 // answer is stored inline and only nodes asked about a second pair spill into a
 // side map. Keeping this path allocation-free matters: the rules ask about
 // millions of identifiers per build.
+struct ModApiExtra {
+    ModApiEntry entries[4];
+    int n{};
+};
 static thread_local HashMap<Ast::Node*, ModApiEntry> g_modapi_first;
-static thread_local HashMap<Ast::Node*, Slice<ModApiEntry>> g_modapi_rest;
+static thread_local HashMap<Ast::Node*, ModApiExtra> g_modapi_rest;
 static thread_local Ast::SourceFile* g_modapi_file;
 static thread_local u64 g_modapi_generation;
 static void reset_reference_symbol_for_file();
@@ -3587,15 +3591,18 @@ static bool is_effect_module_api(Checker::Checker* c, Ast::Node* node, const cha
         if (g_modapi_rest != nullptr) {
             auto [more, more_ok] = g_modapi_rest.find(node);
             if (more_ok)
-                for (auto& entry : more)
+                for (int i = 0; i < more.n; ++i) {
+                    auto& entry = more.entries[i];
                     if (entry.module == mod && entry.api == api_name) return entry.result;
+                }
         }
     }
     bool result = is_effect_module_api_uncached(c, node, module, api);
     if (!first_ok) g_modapi_first.set(node, ModApiEntry{mod, api_name, result});
     else {
-        if (g_modapi_rest == nullptr) g_modapi_rest = make_map<Ast::Node*, Slice<ModApiEntry>>(64);
-        g_modapi_rest.ref(node).push(ModApiEntry{mod, api_name, result});
+        if (g_modapi_rest == nullptr) g_modapi_rest = make_map<Ast::Node*, ModApiExtra>(64);
+        ModApiExtra& extra = g_modapi_rest.ref(node);
+        if (extra.n < 4) extra.entries[extra.n++] = ModApiEntry{mod, api_name, result};
     }
     return result;
 }
