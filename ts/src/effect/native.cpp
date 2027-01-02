@@ -3616,20 +3616,25 @@ static bool data_first_api(Checker::Checker* c, Ast::Node* callee, const char*& 
         {"Effect", "provideService", 3}, {"Effect", "catchTag", 3}, {"Effect", "catch", 2},
         {"Effect", "catchAll", 2}, {"Effect", "onExit", 2}, {"Option", "match", 2},
     };
-    // Most call expressions are not Effect APIs. The syntactic callee name and
-    // the resolved symbol name cover direct calls, property accesses and
-    // re-exported aliases, so the module lookup only runs on those few.
-    Str call_name{};
-    if (callee->kind == Ast::KindIdentifier) call_name = callee->text();
-    else if (callee->kind == Ast::KindPropertyAccessExpression) {
-        auto pa = callee->as_property_access_expression();
-        if (pa->name()) call_name = pa->name()->text();
-    }
+    // Most call expressions are not Effect APIs. Only a callee declared inside
+    // an effect package can match, and that file check is memoized per source
+    // file. The callee's own name cannot be used to reject: a renamed import or
+    // a const alias (`import { try as attempt }`, `const t = Effect.try`)
+    // resolves to the internal symbol name (`try_`), which is then matched
+    // against the module's export table by name below.
     Ast::Symbol* callee_symbol = reference_symbol_at_node(c, callee);
-    Str symbol_name = callee_symbol ? callee_symbol->name() : Str{};
+    bool in_effect_package = false;
+    if (callee_symbol)
+        for (auto d : callee_symbol->declarations())
+            if (is_effect_package_file(Ast::get_source_file_of_node(d))) {
+                in_effect_package = true;
+                break;
+            }
+    if (!in_effect_package) {
+        entry.state = 3;
+        return false;
+    }
     for (auto& e : table) {
-        Str api_name{e.api, int(strlen(e.api))};
-        if (call_name != api_name && symbol_name != api_name) continue;
         if (is_effect_module_api(c, callee, e.module, e.api)) {
             entry.state = 2;
             entry.module = module = e.module;
