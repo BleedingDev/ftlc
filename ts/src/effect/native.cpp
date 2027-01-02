@@ -1332,7 +1332,11 @@ static Slice<Ast::Node*> collect_nodes(Ast::SourceFile* sf) {
     if (!sf) return {};
     u64 generation = g_shared_generation.load(std::memory_order_relaxed);
     if (g_nodes_generation == generation && g_nodes_file == sf) return g_nodes_for_file;
-    Slice<Ast::Node*> nodes{};
+    // The list is only live while this file's rules run, so the buffer is
+    // rewound and reused instead of allocating a fresh array for every file.
+    Slice<Ast::Node*> nodes = g_nodes_for_file;
+    if (g_nodes_generation != generation) nodes = {};
+    nodes.n = 0;
     walk(sf, [&](Ast::Node* n) { nodes.push(n); });
     g_nodes_for_file = nodes;
     g_nodes_file = sf;
@@ -3542,14 +3546,24 @@ struct ModApiEntry {
     Str api;
     bool result{};
 };
-static thread_local HashMap<Ast::Node*, Slice<ModApiEntry>> g_modapi_cache;
+// Almost every node is asked about exactly one (module, api) pair, so the first
+// answer is stored inline and only nodes asked about a second pair spill into a
+// side map. Keeping this path allocation-free matters: the rules ask about
+// millions of identifiers per build.
+static thread_local HashMap<Ast::Node*, ModApiEntry> g_modapi_first;
+static thread_local HashMap<Ast::Node*, Slice<ModApiEntry>> g_modapi_rest;
 static thread_local Ast::SourceFile* g_modapi_file;
 static thread_local u64 g_modapi_generation;
+static void reset_reference_symbol_for_file();
+static void reset_data_first_for_file();
 static void reset_modapi_for(Ast::SourceFile* sf) {
     u64 generation = g_shared_generation.load(std::memory_order_relaxed);
     if (g_modapi_file == sf && g_modapi_generation == generation) return;
-    g_modapi_cache.release();
-    g_modapi_cache = make_map<Ast::Node*, Slice<ModApiEntry>>(256);
+    reset_reference_symbol_for_file();
+    reset_data_first_for_file();
+    if (g_modapi_first == nullptr) g_modapi_first = make_map<Ast::Node*, ModApiEntry>(256);
+    else clear(g_modapi_first);
+    if (g_modapi_rest != nullptr) clear(g_modapi_rest);
     g_modapi_file = sf;
     g_modapi_generation = generation;
 }
@@ -3563,11 +3577,22 @@ static bool is_effect_module_api(Checker::Checker* c, Ast::Node* node, const cha
         if (pa->name() && pa->name()->text() != api_name) return false;
     }
     Str mod{module, int(strlen(module))};
-    Slice<ModApiEntry>& entries = g_modapi_cache.ref(node);
-    for (auto& entry : entries)
-        if (entry.module == mod && entry.api == api_name) return entry.result;
+    auto [first, first_ok] = g_modapi_first.find(node);
+    if (first_ok) {
+        if (first.module == mod && first.api == api_name) return first.result;
+        if (g_modapi_rest != nullptr) {
+            auto [more, more_ok] = g_modapi_rest.find(node);
+            if (more_ok)
+                for (auto& entry : more)
+                    if (entry.module == mod && entry.api == api_name) return entry.result;
+        }
+    }
     bool result = is_effect_module_api_uncached(c, node, module, api);
-    entries.push(ModApiEntry{mod, api_name, result});
+    if (!first_ok) g_modapi_first.set(node, ModApiEntry{mod, api_name, result});
+    else {
+        if (g_modapi_rest == nullptr) g_modapi_rest = make_map<Ast::Node*, Slice<ModApiEntry>>(64);
+        g_modapi_rest.ref(node).push(ModApiEntry{mod, api_name, result});
+    }
     return result;
 }
 static bool is_option_api(Checker::Checker* c, Ast::Node* node, const char* api) {
@@ -3626,13 +3651,19 @@ struct DataFirstEntry {
 static thread_local HashMap<Ast::Node*, DataFirstEntry> g_data_first_api;
 static thread_local bool g_data_first_api_ready;
 static thread_local u64 g_data_first_api_generation;
+// Node-keyed memoization is only meaningful within one file: node pointers from
+// other files never repeat. Clearing at the file boundary keeps the tables
+// bounded and avoids rehashing one that would otherwise grow to millions of keys.
+static void reset_data_first_for_file() {
+    if (g_data_first_api_ready && g_data_first_api != nullptr) clear(g_data_first_api);
+}
 static bool data_first_api(Checker::Checker* c, Ast::Node* callee, const char*& module, const char*& api,
                            int& min_args) {
     if (!callee) return false;
     u64 generation = g_shared_generation.load(std::memory_order_relaxed);
     if (!g_data_first_api_ready || g_data_first_api_generation != generation) {
-        g_data_first_api.release();
-        g_data_first_api = make_map<Ast::Node*, DataFirstEntry>(1024);
+        if (g_data_first_api == nullptr) g_data_first_api = make_map<Ast::Node*, DataFirstEntry>(256);
+        else clear(g_data_first_api);
         g_data_first_api_ready = true;
         g_data_first_api_generation = generation;
     }
@@ -14228,12 +14259,15 @@ struct ReferenceSymbolEntry {
 static thread_local HashMap<Ast::Node*, ReferenceSymbolEntry> g_reference_symbol;
 static thread_local bool g_reference_symbol_ready;
 static thread_local u64 g_reference_symbol_generation;
+static void reset_reference_symbol_for_file() {
+    if (g_reference_symbol_ready && g_reference_symbol != nullptr) clear(g_reference_symbol);
+}
 static Ast::Symbol* reference_symbol_at_node(Checker::Checker* c, Ast::Node* node) {
     if (!c || !node) return nullptr;
     u64 generation = g_shared_generation.load(std::memory_order_relaxed);
     if (!g_reference_symbol_ready || g_reference_symbol_generation != generation) {
-        g_reference_symbol.release();
-        g_reference_symbol = make_map<Ast::Node*, ReferenceSymbolEntry>(1024);
+        if (g_reference_symbol == nullptr) g_reference_symbol = make_map<Ast::Node*, ReferenceSymbolEntry>(256);
+        else clear(g_reference_symbol);
         g_reference_symbol_ready = true;
         g_reference_symbol_generation = generation;
     }
