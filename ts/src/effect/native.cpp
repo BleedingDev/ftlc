@@ -5569,7 +5569,6 @@ static void rule_effectInFailure(RuleContext& ctx) {
         if (type_equivalent_skip(node)) continue;
         if (!node->parent) continue;
         Checker::Type* t = ctx.c->get_type_of_expression(node);
-        if (!t) t = ctx.c->get_type_of_expression(node);
         EffectParts parts{};
         if (!t || !strict_effect_type(ctx.c, t, parts) || !parts.e) continue;
         Slice<Checker::Type*> members = (parts.e->flags() & Checker::TypeFlagsUnion)
